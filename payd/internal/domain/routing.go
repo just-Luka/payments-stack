@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 )
 
@@ -86,6 +87,22 @@ func ParseRoutes(data []byte) (Routes, error) {
 
 // Version is the version of the table.
 func (r Routes) Version() string { return r.version }
+
+// Providers lists every provider the table names, in alphabetical order.
+func (r Routes) Providers() []string {
+	seen := make(map[string]bool)
+	var out []string
+	for _, providers := range r.byKey {
+		for _, p := range providers {
+			if !seen[p] {
+				seen[p] = true
+				out = append(out, p)
+			}
+		}
+	}
+	slices.Sort(out)
+	return out
+}
 
 // Has reports whether there is a route for the method and currency.
 func (r Routes) Has(method Method, currency string) bool {

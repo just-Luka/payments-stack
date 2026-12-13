@@ -1,6 +1,7 @@
 package domain_test
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -129,5 +130,15 @@ func TestNextProvider(t *testing.T) {
 				t.Errorf("reason:\n got %s\nwant %s", reason, tt.reason)
 			}
 		})
+	}
+}
+
+func TestProvidersListsEveryProviderOnce(t *testing.T) {
+	routes, err := domain.ParseRoutes(routing.Default)
+	if err != nil {
+		t.Fatalf("ParseRoutes: %v", err)
+	}
+	if got := routes.Providers(); !slices.Equal(got, []string{"alpha", "bravo"}) {
+		t.Fatalf("Providers() = %v", got)
 	}
 }
