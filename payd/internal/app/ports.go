@@ -184,6 +184,15 @@ type Outbox interface {
 	OutboxStats(ctx context.Context) (OutboxStats, error)
 }
 
+// EventPublisher puts claimed outbox rows on the payment events topic.
+type EventPublisher interface {
+	// Publish sends every row, keyed by its payment, and waits for the
+	// broker. The answer has one entry per row, in the same order: nil if
+	// the broker acknowledged the row. A row without acknowledgement may
+	// still have been written; publishing it again is right.
+	Publish(ctx context.Context, rows []OutboxRow) []error
+}
+
 // InitiateRequest starts one attempt at one provider.
 type InitiateRequest struct {
 	// AttemptID is also the idempotency key the provider sees.
