@@ -51,6 +51,9 @@ type Config struct {
 	ClaimTTL    time.Duration
 	CallTimeout time.Duration
 	MaxCalls    int
+	// Stop is closed when the service shuts down. A worker then finishes
+	// the call it is in and starts no further one. Optional.
+	Stop <-chan struct{}
 }
 
 // Service holds the use cases.
@@ -290,6 +293,10 @@ type outsideCall struct {
 // monotonic one of the process, which may not count the time a whole
 // machine was suspended.
 //
+// After the stop signal the call in flight is finished and its answer
+// stored, and no further call is started: the claim is released and the
+// rest stays scheduled.
+//
 // ErrClaimLost means another worker took the payment over, and
 // ErrClaimExpiring that this worker was too slow to call. Neither is a
 // failure of the payment.
@@ -332,7 +339,7 @@ func (s *Service) AdvancePayment(ctx context.Context) (Advance, error) {
 		}
 		event := s.perform(ctx, *call) // no transaction is open here
 		out.Calls++
-		mayCallAgain := out.Calls < s.cfg.MaxCalls
+		mayCallAgain := out.Calls < s.cfg.MaxCalls && !s.stopping()
 
 		var next *outsideCall
 		renewed := s.cfg.Clock.Now() // the transaction below renews the claim
@@ -364,6 +371,16 @@ func (s *Service) AdvancePayment(ctx context.Context) (Advance, error) {
 		call, claimed = next, renewed
 	}
 	return out, nil
+}
+
+// stopping reports whether the service is shutting down.
+func (s *Service) stopping() bool {
+	select {
+	case <-s.cfg.Stop:
+		return true
+	default:
+		return false
+	}
 }
 
 // planCall picks the call the state machine asked for, if any. Without

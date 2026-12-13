@@ -365,6 +365,9 @@ func Run(ctx context.Context, cfg Config, log *slog.Logger, opts Options) error 
 	meter := metrics.New(routes.Providers()...)
 
 	// --- the use cases and the loops ---
+	// Closed first in a shutdown. The runner then claims nothing new, and
+	// a worker in the middle of a payment starts no further call for it.
+	sagaStop := make(chan struct{})
 	service, err := app.New(app.Config{
 		Store:       store,
 		Gateway:     gateway,
@@ -375,6 +378,7 @@ func Run(ctx context.Context, cfg Config, log *slog.Logger, opts Options) error 
 		Logger:      log,
 		ClaimTTL:    cfg.ClaimTTL,
 		CallTimeout: cfg.CallTimeout,
+		Stop:        sagaStop,
 	})
 	if err != nil {
 		return err
@@ -472,14 +476,17 @@ func Run(ctx context.Context, cfg Config, log *slog.Logger, opts Options) error 
 		done chan struct{}
 	}
 	loops := []*loop{
-		{name: "saga runner", run: runner.Run},
+		{name: "saga runner", run: runner.Run, stop: sagaStop},
 		{name: "consumer", run: consumer.Run},
 		{name: "outbox relay", run: relay.Run},
 		{name: "gauges", run: gauges.Run},
 	}
 	consumerRuns = true
 	for _, l := range loops {
-		l.stop, l.done = make(chan struct{}), make(chan struct{})
+		if l.stop == nil {
+			l.stop = make(chan struct{})
+		}
+		l.done = make(chan struct{})
 		go func() {
 			defer close(l.done)
 			if err := l.run(work, l.stop); err != nil {

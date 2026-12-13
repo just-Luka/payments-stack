@@ -212,7 +212,7 @@ Dependencies point inwards: `adapters, worker → app → domain`. SQL is writte
 
 Every fault in the configuration is named at start, and a value given as zero is a fault, not a request for the default. The service applies its migrations and checks that PostgreSQL answers before it listens; if PostgreSQL does not answer it exits, and whatever runs it starts it again.
 
-On a stop signal: readiness fails, the drain delay passes, the HTTP server stops, the saga workers stop claiming and finish the step they are in, the consumer stops, the relay sends what is left, then the clients and the pool close. What is still running at `PAYD_SHUTDOWN_TIMEOUT` is cut off; its claims run out and another instance repeats the steps.
+On a stop signal: readiness fails, the drain delay passes, the HTTP server stops, the saga workers stop claiming, finish the call they are in, store its answer, release the claim and start no further call, the consumer stops, the relay sends what is left, then the clients and the pool close. What is still running at `PAYD_SHUTDOWN_TIMEOUT` is cut off; its claims run out and another instance repeats the steps.
 
 ### Known limits
 
@@ -349,7 +349,7 @@ Nobody creates topics at run time. The Compose stack creates all three with an i
 | Concurrency | A worker stands still for longer than its claim and wakes up before its call | It checks its own clock before each call, finds less than a call's time left of the claim, and calls nothing. Without the check it would call a provider the payment may have left. |
 | Concurrency | Two `payd` instances | Claims with `SKIP LOCKED` and `claimed_until` for the saga and for the outbox. |
 | Concurrency | The consumer group rebalances in the middle of a record | The record is processed again by the new owner; see idempotency. |
-| Shutdown | `SIGTERM` during a provider call | The call finishes or times out; the claim is released; no goroutine is left running. |
+| Shutdown | `SIGTERM` during a provider call | The call finishes or times out and its answer is stored; no further call is started for that payment; the claim is released; no goroutine is left running. |
 
 ## Local topology
 

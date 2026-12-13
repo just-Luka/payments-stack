@@ -152,3 +152,38 @@ func TestStoringAnAnswerRenewsTheClaim(t *testing.T) {
 		f.wantAttempts(p.ID, "alpha FAILED", "bravo ACCEPTED")
 	})
 }
+
+// After the stop signal a worker finishes the call it is in and stores
+// the answer. It does not start the next call of the chain: that one
+// might not finish before the shutdown ends. The claim is released, so
+// the payment is not left waiting for it to run out.
+func TestAfterTheStopSignalNoFurtherCallIsStarted(t *testing.T) {
+	everywhere(t, func(t *testing.T, f *fixture) {
+		stop := make(chan struct{})
+		f.gateway.ScriptInitiate("alpha", apptest.DeclinedRetryable("unsupported_instrument"))
+		// The signal comes while the call to alpha is on its way.
+		f.gateway.BeforeInitiate = func(app.InitiateRequest) { close(stop) }
+		stopping := f.service(func(c *app.Config) { c.Stop = stop })
+
+		p := f.create(domain.Deposit, "acc_1", 25000)
+		advance, err := stopping.AdvancePayment(ctx)
+		if err != nil {
+			t.Fatalf("advance: %v", err)
+		}
+		// The risk check and the call to alpha; its answer is stored and
+		// bravo is chosen, but not called.
+		if advance.Calls != 2 {
+			t.Errorf("%d calls were made, want 2", advance.Calls)
+		}
+		attempts := f.wantAttempts(p.ID, "alpha FAILED", "bravo INITIATING")
+		if calls := f.gateway.InitiateCalls(attempts[1].ID); calls != 0 {
+			t.Fatalf("bravo was called %d times after the stop signal", calls)
+		}
+
+		// The claim was released: whoever runs next carries on at once,
+		// with no wait for the claim to run out.
+		f.gateway.BeforeInitiate = nil
+		f.drain()
+		f.wantAttempts(p.ID, "alpha FAILED", "bravo ACCEPTED")
+	})
+}
