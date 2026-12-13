@@ -8,6 +8,9 @@ KUBECONFORM   := go run github.com/yannh/kubeconform/cmd/kubeconform@v0.8.0
 # the rules is mounted read-only.
 PROMTOOL      := docker run --rm --entrypoint promtool -v "$(CURDIR)/deploy/prometheus:/etc/prometheus:ro" -w /etc/prometheus prom/prometheus:v3.17.0
 
+# bash, for "set -o pipefail" in k8s-validate.
+SHELL := /bin/bash
+
 .PHONY: generate build test test-integration vet staticcheck lint check
 .PHONY: up down demo logs images compose-validate alerts-validate k8s-validate
 
@@ -72,7 +75,8 @@ alerts-validate:
 
 # Render the Kubernetes manifests and check them, and the Secret template,
 # against the API schemas. Needs kubectl for the rendering; no cluster is
-# contacted.
+# contacted. With pipefail a failed rendering fails the target; without it
+# the checker would be handed nothing and pass.
 k8s-validate:
-	kubectl kustomize deploy/k8s | $(KUBECONFORM) -strict -summary -kubernetes-version 1.32.0
+	set -o pipefail; kubectl kustomize deploy/k8s | $(KUBECONFORM) -strict -summary -kubernetes-version 1.32.0
 	$(KUBECONFORM) -strict -summary -kubernetes-version 1.32.0 deploy/k8s/secrets.example.yaml
