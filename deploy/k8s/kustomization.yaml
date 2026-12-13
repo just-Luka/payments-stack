@@ -1,0 +1,38 @@
+# A base for payd and pspgw. Render it with
+#
+#   kubectl kustomize deploy/k8s
+#
+# It has not run on a cluster: the manifests are checked against the API
+# schemas only (make k8s-validate). See README.md in this folder for what
+# the cluster must already provide.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: payments
+
+resources:
+  - namespace.yaml
+  - payd.yaml
+  - pspgw.yaml
+
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: payments-stack
+
+# Settings that are not secret. The generator adds a hash of the content to
+# each name and rewrites the references, so a changed value rolls the pods.
+configMapGenerator:
+  - name: payd-config
+    envs:
+      - payd.env
+  - name: pspgw-config
+    envs:
+      - pspgw.env
+
+# The image names in the manifests are the ones Compose builds. An overlay
+# points them at a registry and a version:
+#
+# images:
+#   - name: payments-stack-payd
+#     newName: registry.example.com/payments/payd
+#     newTag: "1.0.0"

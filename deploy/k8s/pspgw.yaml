@@ -1,0 +1,127 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pspgw
+  labels:
+    app.kubernetes.io/name: pspgw
+spec:
+  # The gateway keeps no state, so any number of instances can run.
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: pspgw
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      # A new pod must be ready before an old one goes.
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: pspgw
+      annotations:
+        # Read by a Prometheus that discovers pods by annotation. With the
+        # Prometheus Operator use a PodMonitor for the port "http" instead.
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8081"
+        prometheus.io/path: /metrics
+    spec:
+      # pspgw never calls the Kubernetes API.
+      automountServiceAccountToken: false
+      # Longer than PSPGW_DRAIN_DELAY (5s) plus PSPGW_SHUTDOWN_TIMEOUT (15s).
+      # During the delay /readyz already fails, so the pod leaves the
+      # Service before it stops taking calls.
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      topologySpreadConstraints:
+        # Prefer one instance per node, so that one node going away leaves one.
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: pspgw
+      containers:
+        - name: pspgw
+          image: payments-stack-pspgw:dev
+          ports:
+            - name: http
+              containerPort: 8081
+            - name: grpc
+              containerPort: 50051
+          envFrom:
+            - configMapRef:
+                name: pspgw-config
+            # Not part of this base. See secrets.example.yaml.
+            - secretRef:
+                name: pspgw-secrets
+          # Liveness is the process alone: restarting the gateway does not
+          # bring Kafka back.
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          # Readiness is Kafka and the topic. A provider that is down does
+          # not make the gateway unready: the other provider still works.
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 100m
+              memory: 32Mi
+            limits:
+              cpu: "1"
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            # The service writes no files.
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+---
+# One Service for both ports. It spreads connections, not calls: a gRPC
+# client that holds one connection talks to one pod until that pod goes.
+apiVersion: v1
+kind: Service
+metadata:
+  name: pspgw
+  labels:
+    app.kubernetes.io/name: pspgw
+spec:
+  selector:
+    app.kubernetes.io/name: pspgw
+  ports:
+    - name: http
+      port: 8081
+      targetPort: http
+    - name: grpc
+      port: 50051
+      targetPort: grpc
+      appProtocol: grpc
+---
+# A node drain may take one instance at a time.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: pspgw
+  labels:
+    app.kubernetes.io/name: pspgw
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: pspgw
