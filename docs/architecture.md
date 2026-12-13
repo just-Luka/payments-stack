@@ -130,12 +130,14 @@ How a gateway answer is read:
 | `ACCEPTED` | `ACCEPTED` | wait for the event |
 | `DECLINED`, `retryable_elsewhere` true | `FAILED` | next provider of the route, or `FAILED` if none is left |
 | `DECLINED`, `retryable_elsewhere` false | `FAILED` | the payment is `FAILED` |
-| `UNAVAILABLE` | stays `INITIATING` | retry with back-off and jitter (4 tries by default, 0.5 s doubling to 8 s); then the attempt is `FAILED` and the next provider is tried. One exception: if an earlier call for this attempt was sent and its answer was never stored (a crash, a lost claim), the provider may have taken it, so the attempt becomes `UNKNOWN` and the status is asked first |
+| `UNAVAILABLE` | stays `INITIATING` | retry with back-off and jitter (4 tries by default, 0.5 s doubling to 8 s); then the attempt is `FAILED` and the next provider is tried. One exception: if an earlier call for this attempt was sent and its answer was never stored (a crash, a lost claim), the provider may have taken it, so the attempt becomes `UNKNOWN` and the status is asked first. The gateway client reads `UNAVAILABLE` as "not taken" only when the gateway itself answered it, or when the call was never sent. An `UNAVAILABLE` that the gRPC library reports for a call that was sent and whose connection then broke is an unknown outcome |
 | `DEADLINE_EXCEEDED`, any other error | `UNKNOWN` | ask `GetStatus` until there is an answer or the deadline passes |
 
 How a status answer is read: `SUCCEEDED` and `FAILED` are applied like the provider event would be. `PENDING` means keep waiting, and for an attempt that is `UNKNOWN` or still `INITIATING` it also proves the provider has it, so the attempt becomes `ACCEPTED`. `NOT_FOUND` for an attempt that is `UNKNOWN` means the provider never took it, so the attempt is `FAILED` and fallback is safe; for an `ACCEPTED` attempt it changes nothing and the question is asked again.
 
 **Sweeping** is part of the saga runner, not a process of its own. An `ACCEPTED` attempt is asked for its status after `PAYD_STATUS_AFTER` (default 30 s); an `UNKNOWN` one after 2 s, doubling up to the same value. A payment that is still not final at its deadline (`PAYD_PAYMENT_DEADLINE`, default 15 minutes after creation) becomes `NEEDS_REVIEW`: funds that were held stay held, and a person decides. An attempt of a payment in `NEEDS_REVIEW` still records the provider's later word, so the person sees it; no money moves and the payment stays in review.
+
+A status question can overtake the provider's event, for example when the consumer is behind or has just restarted. The status answer carries no amount. So a payment whose event would have shown another amount can be completed from the status answer before that event is read; the event then arrives for a final payment and is recorded as a contradiction. In the same way a late failure that the status question sees before the earlier success was consumed makes the payment fall back, and the first provider's success then arrives for an attempt that is no longer live: the payment ends in `NEEDS_REVIEW`. Both are safe in the sense of this document (nothing is paid twice, a person sees the disagreement), and both are limits: see "Known limits".
 
 **Routing** is a fixed, versioned list in `payd/routing/routes.json`: for each (method, currency) an ordered list of providers. The reason stored on an attempt says which rule chose the provider and why earlier ones were skipped.
 
@@ -147,7 +149,7 @@ How a status answer is read: `SUCCEEDED` and `FAILED` are applied like the provi
 2. Insert `event_id` into `inbox`. If it was already there, stop: it is a duplicate.
 3. Lock the payment row. Feed the event to the state machine. Write the new state, the ledger transfer, the history row and the outbox row.
 
-The offset is committed after the transaction. A failure that is not the record's fault (PostgreSQL down) is retried without end and no offset is committed; the record is never dead-lettered for it.
+The offset is committed after the transaction. A failure that is not the record's fault (PostgreSQL down) is retried without end and no offset is committed; the record is never dead-lettered for it. A dead-letter publish that fails blocks the commit too, so an invalid record is never dropped silently. The consumer is stricter than the schema in two corners: `schema_version` must be the integer `1`, and a string that contains U+0000 is refused.
 
 Events of one payment can arrive in any order and more than once:
 
@@ -162,7 +164,7 @@ Events of one payment can arrive in any order and more than once:
 
 ### Outbox
 
-Every state change of a payment writes a row to `outbox` in the same transaction. A relay claims the oldest pending rows of payments that have no row under a live claim, publishes with no transaction open, one row per payment at a time, marks the acknowledged rows sent and releases the rest. Several relays can run together. One payment's events stay in order; an event can be published twice, never lost. Only the earliest unsent row of a payment can be claimed. A relay's claim carries a token, and marking rows sent or releasing them needs it, so a relay whose claim was taken over cannot mark a row the new owner is still sending. History rows and outbox rows are numbered per payment by counters on the payment row, so a step that runs twice writes each row once.
+Every state change of a payment writes a row to `outbox` in the same transaction. A relay claims the oldest pending rows of payments that have no row under a live claim, publishes with no transaction open, one row per payment at a time, marks the acknowledged rows sent and releases the rest. Several relays can run together. One payment's events stay in order; an event can be published twice, never lost. Only the earliest unsent row of a payment can be claimed. A relay's claim carries a token, and marking rows sent or releasing them needs it, so a relay whose claim was taken over cannot mark a row the new owner is still sending. History rows and outbox rows are numbered per payment by counters on the payment row, so a step that runs twice writes each row once. Marking rows sent and releasing them is retried a few times within one pass, so one lost database connection does not leave rows claimed until the claim runs out. After a stop signal the relay sends what is left in the outbox, within its grace time. On the topic, a second copy of an event can follow a later event of the same payment when two relays overlap; the order of first occurrences per payment is kept.
 
 ### Code layout
 
@@ -174,7 +176,8 @@ payd/
   internal/app/          use cases and ports: PaymentStore, Ledger, ProviderGateway, RiskChecker, Outbox, Metrics, Clock
   internal/adapters/     httpapi, pgstore, gatewayclient (gRPC), kafkain, kafkaout, metrics,
                          and memstore: the in-memory model the property test runs on
-  internal/worker/       saga runner and outbox relay
+  internal/worker/       saga runner, outbox relay, gauge refresher
+  internal/server/       config, checks at start, wiring and Run, so tests can start the whole service
   internal/auth/         bearer tokens
   internal/apptest/      fakes for tests: a scripted gateway, a clock, counting metrics
   migrations/            numbered SQL files, applied at start under an advisory lock
@@ -185,7 +188,37 @@ Dependencies point inwards: `adapters, worker → app → domain`. SQL is writte
 
 ### Metrics
 
-`payd_payments_total{direction,state}`; `payd_attempts_total{provider,outcome}`; `payd_saga_step_duration_seconds{step}`; `payd_provider_events_total{result}` with `result` in `applied`, `duplicate`, `contradiction`, `invalid`; `payd_outbox_pending`; `payd_outbox_oldest_age_seconds`; `payd_payments_needs_review` (gauge); `payd_ledger_imbalance_minor{currency}` (a periodic check that balances sum to zero); `payd_consume_failures_total` (failed attempts on readable records). The `outcome` of `payd_attempts_total` is the attempt's state in lower case; the steps of `payd_saga_step_duration_seconds` are `risk_check`, `initiate` and `status`.
+`payd_payments_total{direction,state}`; `payd_attempts_total{provider,outcome}`; `payd_saga_step_duration_seconds{step}`; `payd_provider_events_total{result}` with `result` in `applied`, `duplicate`, `contradiction`, `invalid`; `payd_outbox_pending`; `payd_outbox_oldest_age_seconds`; `payd_payments_needs_review` (gauge); `payd_ledger_imbalance_minor{currency}` (a periodic check that balances sum to zero); `payd_consume_failures_total` (failed attempts on a record, including a dead-letter publish that failed). The `outcome` of `payd_attempts_total` is the attempt's state in lower case; the steps of `payd_saga_step_duration_seconds` are `risk_check`, `initiate` and `status`.
+
+### Configuration and shutdown
+
+| Variable | Default | Rule |
+|---|---|---|
+| `PAYD_HTTP_ADDR` | `:8080` | |
+| `PAYD_API_TOKENS` | required | comma-separated, each at least 16 characters |
+| `PAYD_DATABASE_URL` | required | PostgreSQL URL |
+| `PAYD_KAFKA_BROKERS` | `localhost:9092` | comma-separated |
+| `PAYD_PROVIDER_EVENTS_TOPIC`, `PAYD_PROVIDER_EVENTS_DLT`, `PAYD_PAYMENT_EVENTS_TOPIC` | `psp.events.v1`, `psp.events.v1.dlt`, `payments.events.v1` | the three must differ |
+| `PAYD_CONSUMER_GROUP` | `payd` | |
+| `PAYD_GATEWAY_ADDR`, `PAYD_GATEWAY_TOKEN` | `localhost:50051`, required | |
+| `PAYD_STATUS_AFTER`, `PAYD_PAYMENT_DEADLINE` | `30s`, `15m` | |
+| `PAYD_WORKERS` | `4` | 1 to 256 |
+| `PAYD_CALL_TIMEOUT`, `PAYD_CLAIM_TTL` | `10s`, `1m` | the claim must outlast a call |
+| `PAYD_POLL_INTERVAL`, `PAYD_PUBLISH_TIMEOUT` | `200ms`, `5s` | |
+| `PAYD_SHUTDOWN_TIMEOUT`, `PAYD_DRAIN_DELAY` | `25s`, `0s` | the shutdown time is at least the call timeout plus 4 s |
+| `PAYD_LOG_LEVEL` | `info` | |
+
+Every fault in the configuration is named at start, and a value given as zero is a fault, not a request for the default. The service applies its migrations and checks that PostgreSQL answers before it listens; if PostgreSQL does not answer it exits, and whatever runs it starts it again.
+
+On a stop signal: readiness fails, the drain delay passes, the HTTP server stops, the saga workers stop claiming and finish the step they are in, the consumer stops, the relay sends what is left, then the clients and the pool close. What is still running at `PAYD_SHUTDOWN_TIMEOUT` is cut off; its claims run out and another instance repeats the steps.
+
+### Known limits
+
+- A status answer has no amount, so the amount check depends on the provider event being read first (see the saga section).
+- `/readyz` is true before the consumer has its partitions.
+- The client tells "the gateway said unavailable" from "the library made it up" by whether response metadata arrived; a proxy between the two services could blur that.
+- No TLS or SASL options for Kafka or the gateway. No per-step time limit against a database connection that accepts and never answers.
+- Tested with one Kafka broker and one PostgreSQL node.
 
 ## `pspgw`: the provider gateway
 
@@ -295,7 +328,7 @@ Nobody creates topics at run time. The Compose stack creates all three with an i
 | Retries | Kafka is unreachable while a webhook arrives | `503`; the provider sends it again. The first try may still reach the topic later, as a copy with the same `event_id`. |
 | Partial failure | `payd` dies after the provider accepted and before it stored the answer | The attempt is still `INITIATING`. The runner calls `Initiate` again with the same id. No second attempt is created. |
 | Partial failure | `payd` dies after the provider accepted, and the repeated `Initiate` is answered `UNAVAILABLE` until the tries are used up | The attempt becomes `UNKNOWN`, not `FAILED`. The status is asked before anything else. |
-| Partial failure | PostgreSQL drops its connections in the middle of a step | The call fails as unavailable; nothing is half written; the repeat finishes the step. |
+| Partial failure | PostgreSQL drops its connections in the middle of a step, or cancels a statement | The call fails as unavailable; nothing is half written; the repeat finishes the step. |
 | Partial failure | `payd` dies after commit and before the publish | The outbox row is still pending; a relay sends it. |
 | Partial failure | The publish succeeded but marking the row sent failed | The event is published twice. Consumers drop the copy by `event_id`. |
 | Partial failure | The gateway published the event but its `200` never reached the provider | The provider sends again; the core drops the copy. |
