@@ -2,7 +2,9 @@ package gatewayclient
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
+	"io"
 	"net"
 	"strings"
 	"sync"
@@ -16,6 +18,7 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
+	"google.golang.org/protobuf/proto"
 
 	providerv1 "github.com/just-Luka/payments-stack/gen/provider/v1"
 	"github.com/just-Luka/payments-stack/payd/internal/app"
@@ -156,51 +159,254 @@ var allFailureCodes = []codes.Code{
 	codes.DataLoss, codes.Unauthenticated,
 }
 
-// Only UNAVAILABLE from the gateway says that the provider took nothing.
-// Every other code leaves the outcome open.
-func TestOnlyUnavailableFromTheGatewayMeansTheProviderTookNothing(t *testing.T) {
-	h := start(t)
-	for _, code := range allFailureCodes {
-		t.Run(code.String(), func(t *testing.T) {
-			h.fake.mu.Lock()
-			h.fake.initiate = func(context.Context, *providerv1.InitiateRequest) (*providerv1.InitiateResponse, error) {
-				return nil, status.Error(code, "the gateway says so")
-			}
-			h.fake.status = func(context.Context, *providerv1.GetStatusRequest) (*providerv1.GetStatusResponse, error) {
-				return nil, status.Error(code, "the gateway says so")
-			}
-			h.fake.mu.Unlock()
+// notTaken answers as the gateway does when a provider did not take the
+// request: UNAVAILABLE with the gateway's mark in the trailer.
+func notTaken(ctx context.Context) error {
+	if err := grpc.SetTrailer(ctx, metadata.Pairs(notTakenTrailer, notTakenValue)); err != nil {
+		return err
+	}
+	return status.Error(codes.Unavailable, "the provider did not take the request")
+}
 
-			_, initiateErr := h.client.Initiate(ctxShort(t), initiateRequest())
-			_, statusErr := h.client.GetStatus(ctxShort(t), statusRequest())
-			for call, err := range map[string]error{"Initiate": initiateErr, "GetStatus": statusErr} {
-				if err == nil {
-					t.Fatalf("%s: no error for %s", call, code)
-				}
-				unavailable := errors.Is(err, app.ErrProviderUnavailable)
-				unknown := errors.Is(err, ErrOutcomeUnknown)
-				if want := code == codes.Unavailable; unavailable != want || unknown == want {
-					t.Errorf("%s with %s: provider unavailable = %v, outcome unknown = %v (%v)", call, code, unavailable, unknown, err)
-				}
+// Only UNAVAILABLE with the gateway's mark says that the provider took
+// nothing. Every code without it leaves the outcome open, UNAVAILABLE
+// too: a proxy on the way, or a gateway that does not set the mark, gives
+// no such promise.
+func TestOnlyTheGatewaysMarkedUnavailableMeansTheProviderTookNothing(t *testing.T) {
+	h := start(t)
+	answer := func(t *testing.T, fail func(ctx context.Context) error) (initiateErr, statusErr error) {
+		t.Helper()
+		h.fake.mu.Lock()
+		h.fake.initiate = func(ctx context.Context, _ *providerv1.InitiateRequest) (*providerv1.InitiateResponse, error) {
+			return nil, fail(ctx)
+		}
+		h.fake.status = func(ctx context.Context, _ *providerv1.GetStatusRequest) (*providerv1.GetStatusResponse, error) {
+			return nil, fail(ctx)
+		}
+		h.fake.mu.Unlock()
+		_, initiateErr = h.client.Initiate(ctxShort(t), initiateRequest())
+		_, statusErr = h.client.GetStatus(ctxShort(t), statusRequest())
+		return initiateErr, statusErr
+	}
+	check := func(t *testing.T, wantUnavailable bool, initiateErr, statusErr error) {
+		t.Helper()
+		for call, err := range map[string]error{"Initiate": initiateErr, "GetStatus": statusErr} {
+			if err == nil {
+				t.Fatalf("%s: no error", call)
 			}
+			unavailable := errors.Is(err, app.ErrProviderUnavailable)
+			unknown := errors.Is(err, ErrOutcomeUnknown)
+			if unavailable != wantUnavailable || unknown == wantUnavailable {
+				t.Errorf("%s: provider unavailable = %v, outcome unknown = %v (%v)", call, unavailable, unknown, err)
+			}
+		}
+	}
+
+	for _, code := range allFailureCodes {
+		t.Run(code.String()+" without the mark", func(t *testing.T) {
+			initiateErr, statusErr := answer(t, func(context.Context) error { return status.Error(code, "someone says so") })
+			check(t, false, initiateErr, statusErr)
 		})
 	}
+	t.Run("Unavailable with the mark", func(t *testing.T) {
+		initiateErr, statusErr := answer(t, notTaken)
+		check(t, true, initiateErr, statusErr)
+	})
+	// The mark belongs to UNAVAILABLE. On another code it promises nothing.
+	t.Run("the mark on another code", func(t *testing.T) {
+		initiateErr, statusErr := answer(t, func(ctx context.Context) error {
+			_ = grpc.SetTrailer(ctx, metadata.Pairs(notTakenTrailer, notTakenValue))
+			return status.Error(codes.DeadlineExceeded, "the outcome is unknown")
+		})
+		check(t, false, initiateErr, statusErr)
+	})
+	t.Run("the mark with another value", func(t *testing.T) {
+		initiateErr, statusErr := answer(t, func(ctx context.Context) error {
+			_ = grpc.SetTrailer(ctx, metadata.Pairs(notTakenTrailer, "taken"))
+			return status.Error(codes.Unavailable, "something else")
+		})
+		check(t, false, initiateErr, statusErr)
+	})
 }
 
 // The gateway may already have written response headers when it answers
-// UNAVAILABLE. It is still the gateway's own word.
-func TestUnavailableAfterResponseHeadersIsStillTheGatewaysWord(t *testing.T) {
+// UNAVAILABLE. With the mark it is still the gateway's own word.
+func TestMarkedUnavailableAfterResponseHeadersIsStillTheGatewaysWord(t *testing.T) {
 	h := start(t)
 	h.fake.initiate = func(ctx context.Context, _ *providerv1.InitiateRequest) (*providerv1.InitiateResponse, error) {
 		if err := grpc.SendHeader(ctx, metadata.Pairs("x-early", "1")); err != nil {
 			return nil, err
 		}
-		return nil, status.Error(codes.Unavailable, "the provider did not take the request")
+		return nil, notTaken(ctx)
 	}
 	_, err := h.client.Initiate(ctxShort(t), initiateRequest())
 	if !errors.Is(err, app.ErrProviderUnavailable) {
 		t.Fatalf("want provider unavailable, got %v", err)
 	}
+}
+
+// The gateway began its answer and the connection broke before the end of
+// it. Response headers arrived, so "the server answered" in some sense, but
+// the status the caller sees is the library's own: the gateway may have
+// been about to say ACCEPTED. Headers prove nothing, whatever they hold.
+func TestAnAnswerCutAfterItsHeadersIsUnknown(t *testing.T) {
+	for name, early := range map[string]metadata.MD{
+		"plain headers":              metadata.Pairs("x-early", "1"),
+		"the mark among the headers": metadata.Pairs(notTakenTrailer, notTakenValue),
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := start(t)
+			arrived := make(chan struct{})
+			release := make(chan struct{})
+			t.Cleanup(func() { close(release) })
+			h.fake.initiate = func(ctx context.Context, _ *providerv1.InitiateRequest) (*providerv1.InitiateResponse, error) {
+				if err := grpc.SendHeader(ctx, early); err != nil {
+					return nil, err
+				}
+				close(arrived)
+				<-release
+				return &providerv1.InitiateResponse{Result: providerv1.InitiateResult_INITIATE_RESULT_ACCEPTED}, nil
+			}
+			go func() {
+				<-arrived
+				// Long enough for the headers to reach the client.
+				time.Sleep(50 * time.Millisecond)
+				h.listener.cut()
+			}()
+			_, err := h.client.Initiate(ctxShort(t), initiateRequest())
+			wantUnknownFromTheLibrary(t, err)
+		})
+	}
+}
+
+// wantUnknownFromTheLibrary checks the money case: the library reported
+// UNAVAILABLE for a call that was sent, and the client did not pass that
+// on as "the provider took nothing".
+func wantUnknownFromTheLibrary(t *testing.T, err error) {
+	t.Helper()
+	if err == nil {
+		t.Fatal("the call succeeded over a cut connection")
+	}
+	if errors.Is(err, app.ErrProviderUnavailable) {
+		t.Fatalf("a request that was sent was reported as not taken: %v", err)
+	}
+	// The premise of the test: the library does use UNAVAILABLE here.
+	if !strings.Contains(err.Error(), codes.Unavailable.String()) {
+		t.Fatalf("the library reported the cut as something else than UNAVAILABLE: %v", err)
+	}
+	if !errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("want outcome unknown, got %v", err)
+	}
+}
+
+// The same on the wire, frame by frame: a gateway that took the request
+// writes the HEADERS frame of its answer, with or without the message
+// that says ACCEPTED, and dies before the trailers.
+func TestAnAcceptedAnswerCutBeforeItsTrailersIsUnknown(t *testing.T) {
+	accepted, err := proto.Marshal(&providerv1.InitiateResponse{
+		Result: providerv1.InitiateResult_INITIATE_RESULT_ACCEPTED, ProviderRef: "ch_1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		name    string
+		headers [][2]string
+		message []byte
+	}{
+		{name: "headers only"},
+		{name: "headers and the message", message: accepted},
+		{name: "headers that carry the mark", headers: [][2]string{{notTakenTrailer, notTakenValue}}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			addr := cutAnswerServer(t, tt.headers, tt.message)
+			client, err := New(Config{Addr: addr, Token: testToken})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = client.Close() })
+			_, err = client.Initiate(ctxShort(t), initiateRequest())
+			wantUnknownFromTheLibrary(t, err)
+		})
+	}
+}
+
+// cutAnswerServer is a bare HTTP/2 server for one call. It answers the
+// request with a HEADERS frame (status 200, the gRPC content type and the
+// extra fields), then with the message if there is one, and closes the
+// connection without the trailers that would carry the gRPC status. A gRPC
+// server cannot be made to stop there, so the frames are written by hand.
+func cutAnswerServer(t *testing.T, extra [][2]string, message []byte) (addr string) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	const (
+		frameData, frameHeaders, frameSettings, framePing = 0x0, 0x1, 0x4, 0x6
+		flagAck, flagEndStream, flagEndHeaders            = 0x1, 0x1, 0x4
+	)
+	write := func(w io.Writer, kind, flags byte, stream uint32, payload []byte) {
+		head := []byte{byte(len(payload) >> 16), byte(len(payload) >> 8), byte(len(payload)), kind, flags, 0, 0, 0, 0}
+		binary.BigEndian.PutUint32(head[5:], stream)
+		_, _ = w.Write(append(head, payload...))
+	}
+	// HPACK: 0x88 is ":status: 200" from the static table; every other
+	// field is written as a literal that is not indexed, with a new name.
+	block := []byte{0x88}
+	for _, field := range append([][2]string{{"content-type", "application/grpc"}}, extra...) {
+		block = append(block, 0x00, byte(len(field[0])))
+		block = append(block, field[0]...)
+		block = append(block, byte(len(field[1])))
+		block = append(block, field[1]...)
+	}
+
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		// The client's preface, then frames. The server's side of the
+		// preface is a SETTINGS frame.
+		if _, err := io.ReadFull(conn, make([]byte, len("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"))); err != nil {
+			return
+		}
+		write(conn, frameSettings, 0, 0, nil)
+		head := make([]byte, 9)
+		for {
+			if _, err := io.ReadFull(conn, head); err != nil {
+				return
+			}
+			payload := make([]byte, int(head[0])<<16|int(head[1])<<8|int(head[2]))
+			if _, err := io.ReadFull(conn, payload); err != nil {
+				return
+			}
+			kind, flags, stream := head[3], head[4], binary.BigEndian.Uint32(head[5:])&0x7fffffff
+			switch {
+			case kind == frameSettings && flags&flagAck == 0:
+				write(conn, frameSettings, flagAck, 0, nil)
+			case kind == framePing && flags&flagAck == 0:
+				write(conn, framePing, flagAck, 0, payload)
+			case kind == frameData && flags&flagEndStream != 0:
+				// The whole request is here: the gateway has taken it.
+				write(conn, frameHeaders, flagEndHeaders, stream, block)
+				if message != nil {
+					// A gRPC message: not compressed, four bytes of length.
+					framed := make([]byte, 5, 5+len(message))
+					binary.BigEndian.PutUint32(framed[1:], uint32(len(message))) //nolint:gosec // a few bytes
+					write(conn, frameData, 0, stream, append(framed, message...))
+				}
+				// Long enough for the client to read what was written.
+				time.Sleep(50 * time.Millisecond)
+				return
+			}
+		}
+	}()
+	return ln.Addr().String()
 }
 
 // The money case. The request reached the gateway, and then the
@@ -235,19 +441,7 @@ func TestAConnectionThatBreaksAfterTheRequestWasSentIsUnknown(t *testing.T) {
 			} else {
 				_, err = h.client.GetStatus(ctxShort(t), statusRequest())
 			}
-			if err == nil {
-				t.Fatal("the call succeeded over a cut connection")
-			}
-			// The premise of the test: the library does use UNAVAILABLE here.
-			if !strings.Contains(err.Error(), codes.Unavailable.String()) {
-				t.Fatalf("the library reported the cut as something else than UNAVAILABLE: %v", err)
-			}
-			if errors.Is(err, app.ErrProviderUnavailable) {
-				t.Fatalf("a request that was sent was reported as not taken: %v", err)
-			}
-			if !errors.Is(err, ErrOutcomeUnknown) {
-				t.Fatalf("want outcome unknown, got %v", err)
-			}
+			wantUnknownFromTheLibrary(t, err)
 		})
 	}
 }

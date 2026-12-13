@@ -130,7 +130,7 @@ How a gateway answer is read:
 | `ACCEPTED` | `ACCEPTED` | wait for the event |
 | `DECLINED`, `retryable_elsewhere` true | `FAILED` | next provider of the route, or `FAILED` if none is left |
 | `DECLINED`, `retryable_elsewhere` false | `FAILED` | the payment is `FAILED` |
-| `UNAVAILABLE` | stays `INITIATING` | retry with back-off and jitter (4 tries by default, 0.5 s doubling to 8 s); then the attempt is `FAILED` and the next provider is tried. One exception: if an earlier call for this attempt was sent and its answer was never stored (a crash, a lost claim), the provider may have taken it, so the attempt becomes `UNKNOWN` and the status is asked first. The gateway client reads `UNAVAILABLE` as "not taken" only when the gateway itself answered it, or when the call was never sent. An `UNAVAILABLE` that the gRPC library reports for a call that was sent and whose connection then broke is an unknown outcome |
+| `UNAVAILABLE` | stays `INITIATING` | retry with back-off and jitter (4 tries by default, 0.5 s doubling to 8 s); then the attempt is `FAILED` and the next provider is tried. One exception: if an earlier call for this attempt was sent and its answer was never stored (a crash, a lost claim), the provider may have taken it, so the attempt becomes `UNKNOWN` and the status is asked first. The gateway client reads `UNAVAILABLE` as "not taken" only when the answer carries the gateway's mark in its trailers (`x-pspgw-status: not-taken`), or when the call was never sent because there was no connection to the gateway. Every other `UNAVAILABLE` is an unknown outcome: the gRPC library reports a connection that broke after the call was sent with the same code, also when the gateway had already begun its answer |
 | `DEADLINE_EXCEEDED`, any other error | `UNKNOWN` | ask `GetStatus` until there is an answer or the deadline passes |
 
 How a status answer is read: `SUCCEEDED` and `FAILED` are applied like the provider event would be. `PENDING` means keep waiting, and for an attempt that is `UNKNOWN` or still `INITIATING` it also proves the provider has it, so the attempt becomes `ACCEPTED`. `NOT_FOUND` for an attempt that is `UNKNOWN` means the provider never took it, so the attempt is `FAILED` and fallback is safe; for an `ACCEPTED` attempt it changes nothing and the question is asked again.
@@ -216,10 +216,10 @@ On a stop signal: readiness fails, the drain delay passes, the HTTP server stops
 
 - A status answer has no amount, so the amount check depends on the provider event being read first (see the saga section).
 - `/readyz` is true before the consumer has its partitions.
-- The client tells "the gateway said unavailable" from "the library made it up" by whether response metadata arrived; a proxy between the two services could blur that.
+- `payd` reads `UNAVAILABLE` as "not taken" only with the gateway's mark. A gateway built before the mark existed sends none, so every such answer is read as unknown and those payments wait for a status answer instead of falling back. Update the gateway before `payd`.
 - No TLS or SASL options for Kafka or the gateway. No per-step time limit against a database connection that accepts and never answers.
 - Tested with one Kafka broker and one PostgreSQL node.
-- A gateway that cannot be reached for more than a few seconds fails the payments started during it with `provider_unavailable`: each provider of the route is tried four times in about three and a half seconds and then given up. No money moves and no provider was asked, so this is safe, but it is not kind. Attempts a provider had already accepted wait and finish when the gateway is back.
+- A gateway that cannot be reached for more than a few seconds fails the payments started during it with `provider_unavailable`: each provider of the route is tried four times in about three and a half seconds and then given up. Those calls were never sent, so no provider was asked and no money moves: this is safe, but it is not kind. A call that was on its way when the gateway went away is different: its outcome is unknown, so the status is asked first, as soon as the gateway is back, and the payment falls back only on the provider's own word. Attempts a provider had already accepted wait and finish then too.
 
 ## `pspgw`: the provider gateway
 
@@ -323,12 +323,13 @@ Nobody creates topics at run time. The Compose stack creates all three with an i
 | Idempotency | `payd` repeats `Initiate` after a crash | The provider sees the same `attempt_id` and answers as before. |
 | Idempotency | A provider event is delivered again | Its `event_id` is already in `inbox`; the transaction does nothing. |
 | Idempotency | A ledger transfer is asked for twice | The unique key on (`payment_id`, `kind`) refuses the second. |
-| Retries | `Initiate` fails with `UNAVAILABLE` | Retried with back-off and jitter, a bounded number of times, then fallback. |
+| Retries | `Initiate` fails with `UNAVAILABLE` and the gateway's mark | Retried with back-off and jitter, a bounded number of times, then fallback. |
 | Retries | A record cannot be processed because PostgreSQL is down | The consumer retries without end and commits no offset. An invalid record goes to the dead-letter topic at once. |
 | Retries | The provider retries a webhook because the gateway answered `503` | A second event with the same id; see idempotency. |
 | Retries | Kafka is unreachable while a webhook arrives | `503`; the provider sends it again. The first try may still reach the topic later, as a copy with the same `event_id`. |
 | Partial failure | `payd` dies after the provider accepted and before it stored the answer | The attempt is still `INITIATING`. The runner calls `Initiate` again with the same id. No second attempt is created. |
 | Partial failure | `payd` dies after the provider accepted, and the repeated `Initiate` is answered `UNAVAILABLE` until the tries are used up | The attempt becomes `UNKNOWN`, not `FAILED`. The status is asked before anything else. |
+| Partial failure | The gateway dies after it began its answer to `Initiate` | The client gets `UNAVAILABLE` from the gRPC library, without the gateway's mark. That is an unknown outcome: the attempt becomes `UNKNOWN` and the status is asked before anything else. |
 | Partial failure | PostgreSQL drops its connections in the middle of a step, or cancels a statement | The call fails as unavailable; nothing is half written; the repeat finishes the step. |
 | Partial failure | `payd` dies after commit and before the publish | The outbox row is still pending; a relay sends it. |
 | Partial failure | The publish succeeded but marking the row sent failed | The event is published twice. Consumers drop the copy by `event_id`. |

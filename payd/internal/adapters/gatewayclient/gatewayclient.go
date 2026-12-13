@@ -3,17 +3,19 @@
 //
 // The one thing the saga depends on is how a failed call is read. The
 // gateway's contract says: UNAVAILABLE means the provider did not take the
-// request; every other failure means the outcome is unknown. This client
-// adds what the contract cannot say, because the gateway is not the only
-// one that can produce UNAVAILABLE: the gRPC library reports a connection
-// that broke in the middle of a call with the same code, and then the
-// gateway may already have passed the request on. See classify.
+// request; every other failure means the outcome is unknown. The gateway
+// is not the only one that can produce UNAVAILABLE: the gRPC library
+// reports a connection that broke in the middle of a call with the same
+// code, and then the gateway may already have passed the request on. So
+// the gateway marks its own UNAVAILABLE with a trailer, and this client
+// believes no other. See classify.
 package gatewayclient
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"google.golang.org/grpc"
@@ -40,6 +42,13 @@ const maxMessageBytes = 64 << 10
 // ErrOutcomeUnknown marks a call that got no usable answer and may have
 // reached the provider. It is never app.ErrProviderUnavailable.
 var ErrOutcomeUnknown = errors.New("the outcome at the provider is unknown")
+
+// The gateway's mark on its own UNAVAILABLE: a trailer that only the
+// gateway sets, and only when the provider did not take the request.
+const (
+	notTakenTrailer = "x-pspgw-status"
+	notTakenValue   = "not-taken"
+)
 
 // Config is what the client needs.
 type Config struct {
@@ -132,21 +141,24 @@ func bearer(token string) grpc.UnaryClientInterceptor {
 // trace is what the library reports about one call besides its error.
 type trace struct {
 	peer    peer.Peer
-	header  metadata.MD
 	trailer metadata.MD
 }
 
 func (t *trace) options() []grpc.CallOption {
-	return []grpc.CallOption{grpc.Peer(&t.peer), grpc.Header(&t.header), grpc.Trailer(&t.trailer)}
+	return []grpc.CallOption{grpc.Peer(&t.peer), grpc.Trailer(&t.trailer)}
 }
 
 // sent reports whether the call was given to a connection. Without one
 // the request never left this process.
 func (t *trace) sent() bool { return t.peer.Addr != nil }
 
-// answered reports whether the server answered the call: any response
-// carries header fields. An error the library made up itself has none.
-func (t *trace) answered() bool { return len(t.header) > 0 || len(t.trailer) > 0 }
+// notTaken reports whether the answer carries the gateway's mark. Only a
+// trailer counts. Trailers come with the status, at the end of an answer;
+// the library never makes one up, and an answer that was cut after its
+// headers has none, whatever the headers held.
+func (t *trace) notTaken() bool {
+	return slices.Equal(t.trailer.Get(notTakenTrailer), []string{notTakenValue})
+}
 
 // classify turns the failure of a call into the saga's two kinds.
 //
@@ -154,19 +166,20 @@ func (t *trace) answered() bool { return len(t.header) > 0 || len(t.trailer) > 0
 // returned only for the status UNAVAILABLE, and only when one of two
 // things is certain:
 //
-//   - the gateway itself answered UNAVAILABLE, which is its promise that
-//     the provider took nothing, or
+//   - the gateway itself answered UNAVAILABLE and marked it, which is its
+//     promise that the provider took nothing, or
 //   - the call was never sent, because there was no connection to the
 //     gateway.
 //
-// An UNAVAILABLE that the library made up for a call that was sent (the
-// connection broke before the answer came) proves nothing: the gateway may
-// have passed the request on already. That, like every other failure, is
-// ErrOutcomeUnknown, and the saga asks for the status before anything
-// else.
+// An UNAVAILABLE without the mark proves nothing. The library reports a
+// connection that broke after the call was sent with this code, also when
+// the gateway had begun its answer and was about to say ACCEPTED. A proxy
+// between the two services can answer it as well. That, like every other
+// failure, is ErrOutcomeUnknown, and the saga asks for the status before
+// anything else.
 func classify(call string, err error, t *trace) error {
 	st, _ := status.FromError(err)
-	if st.Code() == codes.Unavailable && (t.answered() || !t.sent()) {
+	if st.Code() == codes.Unavailable && (t.notTaken() || !t.sent()) {
 		return fmt.Errorf("gatewayclient: %s: %w: %s", call, app.ErrProviderUnavailable, st.Message())
 	}
 	return fmt.Errorf("gatewayclient: %s: %w: %s: %s", call, ErrOutcomeUnknown, st.Code(), st.Message())

@@ -13,6 +13,7 @@ Treating a timeout as a failure is the usual first version, and it is how money 
 Only a provider's own answer makes an attempt fail.
 
 - The gateway tells the two cases apart and the difference is part of its contract. `UNAVAILABLE` means the provider did not take the request: the connection was refused, or the provider answered that it is not accepting requests. `DEADLINE_EXCEEDED`, and any error the gateway cannot classify, means the request may have been taken.
+- The gateway is not the only one that can produce `UNAVAILABLE`. The gRPC library reports a connection that broke after the request was sent with the same code, and so can a proxy, also when the gateway had already passed the request on. So the gateway marks its own `UNAVAILABLE` with a trailer (`x-pspgw-status: not-taken`), and the core reads `UNAVAILABLE` as "not taken" only with that mark, or when the call was never sent because there was no connection to the gateway. Every other `UNAVAILABLE` is unknown.
 - After `UNAVAILABLE` the core retries, and then falls back to the next provider.
 - One case makes `UNAVAILABLE` unsafe: an earlier call for the same attempt was sent and its answer was never stored, because the process died or lost its claim. The provider may have taken that first call. The attempt row counts the calls sent, and when the count says an answer is missing, running out of retries makes the attempt `UNKNOWN`, not `FAILED`.
 - After anything else the attempt becomes `UNKNOWN`. The core asks for its status until the provider says succeeded, failed or never heard of it. Only "never heard of it" allows fallback.
@@ -22,6 +23,7 @@ Only a provider's own answer makes an attempt fail.
 ## Consequences
 
 - A payment cannot be sent to two providers because of a timeout.
+- A gateway and a core have to agree on the mark. A gateway without it is read as "unknown" every time, which is slow and safe, so the gateway is updated first.
 - Some payments end in `NEEDS_REVIEW` that a looser rule would have failed and retried. That is the intended trade: a client who waits, against a client who is paid twice or charged twice.
 - `NEEDS_REVIEW` needs someone to look at it. This version has a gauge and an alert for it and no screen to resolve it.
 - The rule depends on the provider's status query being truthful, in particular on "not found" meaning not taken. A provider that answers "not found" for a request it is still working on would break it. With such a provider, "not found" would have to be read as unknown as well, and fallback after a timeout would not be possible at all.
