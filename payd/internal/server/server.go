@@ -38,6 +38,7 @@ const (
 	DefaultGatewayAddr     = "localhost:50051"
 	DefaultStatusAfter     = 30 * time.Second
 	DefaultPaymentDeadline = 15 * time.Minute
+	DefaultNotFoundAfter   = 30 * time.Second
 	DefaultWorkers         = 4
 	DefaultClaimTTL        = app.DefaultClaimTTL
 	DefaultCallTimeout     = app.DefaultCallTimeout
@@ -90,6 +91,11 @@ type Config struct {
 	// PaymentDeadline is how long after its creation a payment that is
 	// not final goes to NEEDS_REVIEW.
 	PaymentDeadline time.Duration
+	// NotFoundAfter is how long an attempt's outcome must have been
+	// unknown before a provider's "not found" is believed and the next
+	// provider is tried. Longer than the gateway's time limit for a
+	// provider call, with a margin: a request can still be on its way.
+	NotFoundAfter time.Duration
 	// Workers is the number of payments advanced at once.
 	Workers int
 	// ClaimTTL is how long a worker's claim on a payment lasts if the
@@ -148,6 +154,7 @@ func (c Config) withDefaults() Config {
 	}
 	duration(&c.StatusAfter, DefaultStatusAfter)
 	duration(&c.PaymentDeadline, DefaultPaymentDeadline)
+	duration(&c.NotFoundAfter, DefaultNotFoundAfter)
 	duration(&c.ClaimTTL, DefaultClaimTTL)
 	duration(&c.CallTimeout, DefaultCallTimeout)
 	duration(&c.ShutdownTimeout, DefaultShutdownTimeout)
@@ -227,7 +234,7 @@ func (c Config) ValidateAs(names map[string]string) error {
 		field string
 		value time.Duration
 	}{
-		{"StatusAfter", c.StatusAfter}, {"PaymentDeadline", c.PaymentDeadline}, {"ClaimTTL", c.ClaimTTL},
+		{"StatusAfter", c.StatusAfter}, {"PaymentDeadline", c.PaymentDeadline}, {"NotFoundAfter", c.NotFoundAfter}, {"ClaimTTL", c.ClaimTTL},
 		{"CallTimeout", c.CallTimeout}, {"ShutdownTimeout", c.ShutdownTimeout}, {"PollInterval", c.PollInterval},
 	} {
 		if d.value <= 0 {
@@ -309,6 +316,7 @@ func Run(ctx context.Context, cfg Config, log *slog.Logger, opts Options) error 
 	policy := domain.DefaultPolicy()
 	policy.StatusAfter = cfg.StatusAfter
 	policy.PaymentDeadline = cfg.PaymentDeadline
+	policy.NotFoundAfter = cfg.NotFoundAfter
 	if opts.TunePolicy != nil {
 		opts.TunePolicy(&policy)
 	}
@@ -495,6 +503,7 @@ func Run(ctx context.Context, cfg Config, log *slog.Logger, opts Options) error 
 		// As text: a JSON log writes a duration as a count of nanoseconds.
 		slog.String("status_after", policy.StatusAfter.String()),
 		slog.String("payment_deadline", policy.PaymentDeadline.String()),
+		slog.String("not_found_after", policy.NotFoundAfter.String()),
 		slog.String("claim_ttl", cfg.ClaimTTL.String()),
 		slog.String("call_timeout", cfg.CallTimeout.String()),
 		slog.String("shutdown_timeout", cfg.ShutdownTimeout.String()),

@@ -33,6 +33,7 @@ const (
 	envGatewayToken        = "PAYD_GATEWAY_TOKEN"
 	envStatusAfter         = "PAYD_STATUS_AFTER"
 	envPaymentDeadline     = "PAYD_PAYMENT_DEADLINE"
+	envNotFoundAfter       = "PAYD_NOT_FOUND_AFTER"
 	envWorkers             = "PAYD_WORKERS"
 	envClaimTTL            = "PAYD_CLAIM_TTL"
 	envCallTimeout         = "PAYD_CALL_TIMEOUT"
@@ -58,6 +59,7 @@ var envNames = map[string]string{
 	"GatewayToken":        envGatewayToken,
 	"StatusAfter":         envStatusAfter,
 	"PaymentDeadline":     envPaymentDeadline,
+	"NotFoundAfter":       envNotFoundAfter,
 	"Workers":             envWorkers,
 	"ClaimTTL":            envClaimTTL,
 	"CallTimeout":         envCallTimeout,
@@ -103,6 +105,7 @@ func loadConfig(getenv func(string) string) (config, error) {
 		GatewayToken:        getenv(envGatewayToken),
 		StatusAfter:         duration(envStatusAfter, server.DefaultStatusAfter),
 		PaymentDeadline:     duration(envPaymentDeadline, server.DefaultPaymentDeadline),
+		NotFoundAfter:       duration(envNotFoundAfter, server.DefaultNotFoundAfter),
 		ClaimTTL:            duration(envClaimTTL, server.DefaultClaimTTL),
 		CallTimeout:         duration(envCallTimeout, server.DefaultCallTimeout),
 		ShutdownTimeout:     duration(envShutdownTimeout, server.DefaultShutdownTimeout),
@@ -125,6 +128,7 @@ func loadConfig(getenv func(string) string) (config, error) {
 		value *time.Duration
 	}{
 		{envStatusAfter, &cfg.Server.StatusAfter}, {envPaymentDeadline, &cfg.Server.PaymentDeadline},
+		{envNotFoundAfter, &cfg.Server.NotFoundAfter},
 		{envClaimTTL, &cfg.Server.ClaimTTL}, {envCallTimeout, &cfg.Server.CallTimeout},
 		{envShutdownTimeout, &cfg.Server.ShutdownTimeout}, {envPollInterval, &cfg.Server.PollInterval},
 		{envPublishTimeout, &cfg.Server.PublishTimeout},

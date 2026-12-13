@@ -179,6 +179,13 @@ services:
       # goes to NEEDS_REVIEW. The service's default is 15m; with it the
       # "stuck" scenario of the demo would take a quarter of an hour.
       PAYD_PAYMENT_DEADLINE: ${PAYD_PAYMENT_DEADLINE:-30s}
+      # DEMO TIMING. How long an attempt's outcome must have been unknown
+      # before a provider's "not found" is believed and the next provider is
+      # tried. It has to cover the gateway's limit for a provider call (2s
+      # here) and what a provider may still do with a request after that (the
+      # 4s "hang"), and to stay well under the deadline above, or no payment
+      # could fall back this way. The service's default is 30s.
+      PAYD_NOT_FOUND_AFTER: ${PAYD_NOT_FOUND_AFTER:-8s}
       PAYD_LOG_LEVEL: ${PAYD_LOG_LEVEL:-info}
     depends_on:
       postgres:

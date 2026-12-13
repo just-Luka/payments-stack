@@ -51,8 +51,8 @@ func TestLoadConfigDefaults(t *testing.T) {
 		s.CallTimeout != 10*time.Second || s.ShutdownTimeout != 25*time.Second {
 		t.Errorf("times = %s, %s, %s, %s, %s", s.StatusAfter, s.PaymentDeadline, s.ClaimTTL, s.CallTimeout, s.ShutdownTimeout)
 	}
-	if s.PollInterval != 200*time.Millisecond || s.PublishTimeout != 5*time.Second || s.DrainDelay != 0 {
-		t.Errorf("further times = %s, %s, %s", s.PollInterval, s.PublishTimeout, s.DrainDelay)
+	if s.PollInterval != 200*time.Millisecond || s.PublishTimeout != 5*time.Second || s.DrainDelay != 0 || s.NotFoundAfter != 30*time.Second {
+		t.Errorf("further times = %s, %s, %s, %s", s.PollInterval, s.PublishTimeout, s.DrainDelay, s.NotFoundAfter)
 	}
 	if s.Workers != 4 {
 		t.Errorf("workers = %d", s.Workers)
@@ -79,6 +79,7 @@ func TestLoadConfigReadsEveryVariable(t *testing.T) {
 		envGatewayToken:        testGatewayToken,
 		envStatusAfter:         "3s",
 		envPaymentDeadline:     "30s",
+		envNotFoundAfter:       "8s",
 		envWorkers:             "9",
 		envClaimTTL:            "45s",
 		envCallTimeout:         "4s",
@@ -107,7 +108,7 @@ func TestLoadConfigReadsEveryVariable(t *testing.T) {
 	}
 	if s.StatusAfter != 3*time.Second || s.PaymentDeadline != 30*time.Second || s.ClaimTTL != 45*time.Second ||
 		s.CallTimeout != 4*time.Second || s.ShutdownTimeout != 20*time.Second || s.PollInterval != 50*time.Millisecond ||
-		s.PublishTimeout != 2*time.Second || s.DrainDelay != time.Second {
+		s.PublishTimeout != 2*time.Second || s.DrainDelay != time.Second || s.NotFoundAfter != 8*time.Second {
 		t.Errorf("times were not all read: %+v", s)
 	}
 	if s.Workers != 9 || cfg.LogLevel != slog.LevelDebug {
@@ -140,6 +141,8 @@ func TestLoadConfigNamesEveryFault(t *testing.T) {
 		{"no workers", with(map[string]string{envWorkers: "0"}), []string{envWorkers}},
 		{"too many workers", with(map[string]string{envWorkers: "100000"}), []string{envWorkers}},
 		{"claim not longer than a call", with(map[string]string{envClaimTTL: "10s"}), []string{envClaimTTL + " must be longer than " + envCallTimeout}},
+		{"a zero time for \"not found\"", with(map[string]string{envNotFoundAfter: "0s"}), []string{envNotFoundAfter + " must be a positive duration"}},
+		{"a time for \"not found\" without unit", with(map[string]string{envNotFoundAfter: "30"}), []string{envNotFoundAfter + " must be a duration"}},
 		{"shutdown shorter than a call", with(map[string]string{envShutdownTimeout: "10s"}), []string{envShutdownTimeout + " must be at least " + envCallTimeout}},
 		{"publish timeout below the client's limit", with(map[string]string{envPublishTimeout: "500ms"}), []string{envPublishTimeout}},
 		{"negative drain delay", with(map[string]string{envDrainDelay: "-1s"}), []string{envDrainDelay}},

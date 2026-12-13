@@ -27,6 +27,7 @@ var (
 		InitiateBackoff:    time.Second,
 		InitiateBackoffMax: 8 * time.Second,
 		RiskRetry:          2 * time.Second,
+		NotFoundAfter:      30 * time.Second,
 	}
 	machine = domain.Machine{Policy: policy}
 )
@@ -131,6 +132,9 @@ var events = []namedEvent{
 	{"initiate unavailable", domain.Event{Kind: domain.EventInitiateAnswered, At: now, AttemptID: a1, Initiate: domain.InitiateUnavailable}},
 	{"initiate outcome unknown", domain.Event{Kind: domain.EventInitiateAnswered, At: now, AttemptID: a1, Initiate: domain.InitiateUnknown}},
 	{"status not found", domain.Event{Kind: domain.EventStatusAnswered, At: now, AttemptID: a1, Status: domain.StatusNotFound}},
+	// The attempts of the table last changed at t0. Ten seconds later a
+	// "not found" is too early to be believed.
+	{"status not found, too early", domain.Event{Kind: domain.EventStatusAnswered, At: t0.Add(10 * time.Second), AttemptID: a1, Status: domain.StatusNotFound}},
 	{"status pending", domain.Event{Kind: domain.EventStatusAnswered, At: now, AttemptID: a1, Status: domain.StatusPending}},
 	{"status succeeded", domain.Event{Kind: domain.EventStatusAnswered, At: now, AttemptID: a1, Status: domain.StatusSucceeded}},
 	{"status failed", domain.Event{Kind: domain.EventStatusAnswered, At: now, AttemptID: a1, Status: domain.StatusFailed, Code: "card_declined"}},
@@ -549,6 +553,133 @@ func TestUnavailableAfterALostAnswerIsNotAFailure(t *testing.T) {
 	}
 }
 
+// A provider that says "not found" a moment after a call timed out may
+// simply not have the request yet: it can be in a queue or on its way.
+// Giving the attempt up then would send the payment to a second provider
+// while the first is about to take it.
+func TestNotFoundIsBelievedOnlyAfterTheMinimumTime(t *testing.T) {
+	notFoundAt := func(p domain.Payment, attempts []domain.Attempt, at time.Time) domain.Result {
+		return machine.Apply(p, attempts, domain.Event{
+			Kind: domain.EventStatusAnswered, At: at, AttemptID: a1, Status: domain.StatusNotFound, Jitter: 0.5,
+		})
+	}
+	unknownSince := t0 // the fixtures' attempts last changed at t0
+	believable := unknownSince.Add(policy.NotFoundAfter)
+
+	p := payment(domain.Deposit, domain.PaymentProcessing)
+	attempts := []domain.Attempt{attempt(a1, "alpha", domain.AttemptUnknown)}
+
+	// Asked again and again before the time: the attempt stays UNKNOWN,
+	// no route is asked for, and the next question comes no later than
+	// the moment from which the answer counts.
+	at := unknownSince.Add(time.Second)
+	for question := 1; at.Before(believable); question++ {
+		r := notFoundAt(p, attempts, at)
+		if r.Verdict != domain.Applied {
+			t.Fatalf("question %d at +%v: verdict %v", question, at.Sub(unknownSince), r.Verdict)
+		}
+		a := r.Attempts[0]
+		if a.State != domain.AttemptUnknown {
+			t.Fatalf("question %d at +%v: the attempt became %s", question, at.Sub(unknownSince), a.State)
+		}
+		if !a.UpdatedAt.Equal(unknownSince) {
+			t.Fatalf("question %d: the attempt's time moved to %v, so the minimum time would start again", question, a.UpdatedAt)
+		}
+		if a.StatusTries != question {
+			t.Errorf("question %d: %d status tries counted", question, a.StatusTries)
+		}
+		for _, e := range r.Effects {
+			if e.Kind == domain.EffectChooseRoute {
+				t.Fatalf("question %d at +%v: a second provider is asked for", question, at.Sub(unknownSince))
+			}
+		}
+		next := r.Payment.NextActionAt
+		if !next.After(at) || next.After(believable) {
+			t.Fatalf("question %d at +%v: next question at +%v, want after now and no later than +%v",
+				question, at.Sub(unknownSince), next.Sub(unknownSince), policy.NotFoundAfter)
+		}
+		p, attempts, at = r.Payment, r.Attempts, next
+	}
+	if !at.Equal(believable) {
+		t.Fatalf("the questions ended at +%v, want exactly +%v", at.Sub(unknownSince), policy.NotFoundAfter)
+	}
+
+	// From the minimum time on, the provider's word is taken.
+	r := notFoundAt(p, attempts, believable)
+	if a := r.Attempts[0]; a.State != domain.AttemptFailed || a.FailureCode != domain.CodeNotFoundAtProvider {
+		t.Fatalf("at the minimum time the attempt is %s (%s), want FAILED (%s)", a.State, a.FailureCode, domain.CodeNotFoundAtProvider)
+	}
+	asked := false
+	for _, e := range r.Effects {
+		asked = asked || e.Kind == domain.EffectChooseRoute
+	}
+	if !asked {
+		t.Error("no route is asked for after the attempt failed")
+	}
+}
+
+// A status question that got no answer says nothing, and it must not
+// restart the minimum time either.
+func TestAStatusQuestionWithoutAnswerDoesNotRestartTheMinimumTime(t *testing.T) {
+	p := payment(domain.Deposit, domain.PaymentProcessing)
+	r := machine.Apply(p, []domain.Attempt{attempt(a1, "alpha", domain.AttemptUnknown)}, domain.Event{
+		Kind: domain.EventStatusAnswered, At: t0.Add(20 * time.Second), AttemptID: a1, Status: domain.StatusUnavailable,
+	})
+	r = machine.Apply(r.Payment, r.Attempts, domain.Event{
+		Kind: domain.EventStatusAnswered, At: t0.Add(policy.NotFoundAfter), AttemptID: a1, Status: domain.StatusNotFound,
+	})
+	if got := r.Attempts[0].State; got != domain.AttemptFailed {
+		t.Fatalf("the attempt is %s, want FAILED: it was unknown for the whole minimum time", got)
+	}
+}
+
+// The minimum time starts when the attempt became UNKNOWN, which is when
+// the last call for it ended.
+func TestTheMinimumTimeStartsWhenTheAttemptBecameUnknown(t *testing.T) {
+	p := payment(domain.Deposit, domain.PaymentProcessing)
+	timedOut := now
+	r := machine.Apply(p, []domain.Attempt{attempt(a1, "alpha", domain.AttemptInitiating)}, domain.Event{
+		Kind: domain.EventInitiateAnswered, At: timedOut, AttemptID: a1, Initiate: domain.InitiateUnknown,
+	})
+	if got := r.Attempts[0].State; got != domain.AttemptUnknown {
+		t.Fatalf("the attempt is %s, want UNKNOWN", got)
+	}
+	early := machine.Apply(r.Payment, r.Attempts, domain.Event{
+		Kind: domain.EventStatusAnswered, At: timedOut.Add(policy.NotFoundAfter - time.Millisecond), AttemptID: a1, Status: domain.StatusNotFound,
+	})
+	if got := early.Attempts[0].State; got != domain.AttemptUnknown {
+		t.Errorf("a millisecond before the minimum time the attempt is %s, want UNKNOWN", got)
+	}
+	late := machine.Apply(r.Payment, r.Attempts, domain.Event{
+		Kind: domain.EventStatusAnswered, At: timedOut.Add(policy.NotFoundAfter), AttemptID: a1, Status: domain.StatusNotFound,
+	})
+	if got := late.Attempts[0].State; got != domain.AttemptFailed {
+		t.Errorf("at the minimum time the attempt is %s, want FAILED", got)
+	}
+}
+
+// The payment's deadline is the backstop: a minimum time that reaches
+// past it means the payment goes to review, never to a second provider.
+func TestAnEarlyNotFoundNeverSchedulesPastTheDeadline(t *testing.T) {
+	p := payment(domain.Deposit, domain.PaymentProcessing)
+	a := attempt(a1, "alpha", domain.AttemptUnknown)
+	a.UpdatedAt = p.Deadline.Add(-10 * time.Second)
+	a.StatusTries = 10 // the back-off is at its longest
+	r := machine.Apply(p, []domain.Attempt{a}, domain.Event{
+		Kind: domain.EventStatusAnswered, At: p.Deadline.Add(-5 * time.Second), AttemptID: a1, Status: domain.StatusNotFound, Jitter: 0.999,
+	})
+	if got := r.Attempts[0].State; got != domain.AttemptUnknown {
+		t.Fatalf("the attempt is %s, want UNKNOWN", got)
+	}
+	if !r.Payment.NextActionAt.Equal(p.Deadline) {
+		t.Errorf("next action at %v, want the deadline %v", r.Payment.NextActionAt, p.Deadline)
+	}
+	r = machine.Apply(r.Payment, r.Attempts, domain.Event{Kind: domain.EventDue, At: p.Deadline})
+	if r.Payment.State != domain.PaymentNeedsReview {
+		t.Errorf("at the deadline the payment is %s, want NEEDS_REVIEW", r.Payment.State)
+	}
+}
+
 func TestStatusQuestionsForAnUnknownAttemptBackOffUpToTheSweepInterval(t *testing.T) {
 	p := payment(domain.Deposit, domain.PaymentProcessing)
 	attempts := []domain.Attempt{attempt(a1, "alpha", domain.AttemptUnknown)}
@@ -631,6 +762,7 @@ func TestPolicyValidate(t *testing.T) {
 		func(p *domain.Policy) { p.InitiateBackoff = 0 },
 		func(p *domain.Policy) { p.InitiateBackoffMax = p.InitiateBackoff - 1 },
 		func(p *domain.Policy) { p.RiskRetry = 0 },
+		func(p *domain.Policy) { p.NotFoundAfter = 0 },
 	}
 	for i, change := range bad {
 		p := domain.DefaultPolicy()

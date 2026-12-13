@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -348,6 +349,28 @@ func (m *model) check(rt *rapid.T) {
 		}
 		if notFailed > 1 {
 			rt.Fatalf("payment %s has %d attempts that are not FAILED:\n%s", id, notFailed, historyText(d))
+		}
+
+		// An attempt is given up as "not found at the provider" only
+		// after it was unknown for the minimum time.
+		for _, a := range d.Attempts {
+			if a.State != domain.AttemptFailed || a.FailureCode != domain.CodeNotFoundAtProvider {
+				continue
+			}
+			var becameUnknown, failed time.Time
+			for _, h := range d.History {
+				switch {
+				case !strings.Contains(h.Detail, a.ID):
+				case h.Type == "attempt.unknown":
+					becameUnknown = h.At
+				case h.Type == "attempt.failed":
+					failed = h.At
+				}
+			}
+			if becameUnknown.IsZero() || failed.Sub(becameUnknown) < testPolicy().NotFoundAfter {
+				rt.Fatalf("payment %s: attempt %s was unknown at %v and given up as not found at %v, sooner than %v:\n%s",
+					id, a.ID, becameUnknown, failed, testPolicy().NotFoundAfter, historyText(d))
+			}
 		}
 
 		// A final state never changes, and neither do its transfers.

@@ -67,12 +67,20 @@ func newPostgresEnv(t testing.TB) *env {
 		}
 	}
 	// The database's clock cannot be moved, so everything the store has
-	// scheduled is moved back instead. No production code knows of this.
+	// scheduled or stamped is moved back instead: what is to come gets
+	// nearer and what has happened gets older. No production code knows
+	// of this.
 	e.pass = func(d time.Duration) {
 		exec(`UPDATE payments.payment
 		      SET next_action_at = next_action_at - $1::interval,
 		          deadline_at    = deadline_at    - $1::interval,
-		          claimed_until  = claimed_until  - $1::interval`, d)
+		          claimed_until  = claimed_until  - $1::interval,
+		          created_at     = created_at     - $1::interval,
+		          updated_at     = updated_at     - $1::interval`, d)
+		exec(`UPDATE payments.attempt
+		      SET created_at = created_at - $1::interval,
+		          updated_at = updated_at - $1::interval`, d)
+		exec(`UPDATE payments.payment_event SET at = at - $1::interval`, d)
 		exec(`UPDATE payments.outbox
 		      SET created_at    = created_at    - $1::interval,
 		          claimed_until = claimed_until - $1::interval`, d)

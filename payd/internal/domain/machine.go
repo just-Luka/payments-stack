@@ -30,6 +30,14 @@ type Policy struct {
 	// RiskRetry is the wait before the risk check is asked again after it
 	// could not answer.
 	RiskRetry time.Duration
+	// NotFoundAfter is how long an attempt must have been UNKNOWN before
+	// a provider's "not found" is believed. A request can still be in a
+	// queue or on its way when the first status question is answered, so
+	// this must be longer than the gateway's time limit for a provider
+	// call, with a margin. At or above PaymentDeadline no "not found" for
+	// an unknown attempt is ever believed: such a payment goes to review
+	// at its deadline.
+	NotFoundAfter time.Duration
 }
 
 // DefaultPolicy returns the numbers of the contract.
@@ -42,6 +50,7 @@ func DefaultPolicy() Policy {
 		InitiateBackoff:    500 * time.Millisecond,
 		InitiateBackoffMax: 8 * time.Second,
 		RiskRetry:          2 * time.Second,
+		NotFoundAfter:      30 * time.Second,
 	}
 }
 
@@ -49,7 +58,7 @@ func DefaultPolicy() Policy {
 func (p Policy) Validate() error {
 	switch {
 	case p.PaymentDeadline <= 0, p.StatusAfter <= 0, p.UnknownRetry <= 0,
-		p.InitiateBackoff <= 0, p.InitiateBackoffMax <= 0, p.RiskRetry <= 0:
+		p.InitiateBackoff <= 0, p.InitiateBackoffMax <= 0, p.RiskRetry <= 0, p.NotFoundAfter <= 0:
 		return errors.New("policy: every duration must be greater than 0")
 	case p.MaxInitiateTries < 1:
 		return errors.New("policy: at least one try to initiate is required")
@@ -550,8 +559,20 @@ func (s *step) statusAnswered(e Event) {
 	case StatusNotFound:
 		switch a.State {
 		case AttemptUnknown:
-			// The provider never took it. Trying another one is safe.
 			s.verdict = Applied
+			if believable := s.unknownSince(a).Add(s.policy.NotFoundAfter); s.at.Before(believable) {
+				// Too early. The request may still be in a queue or on
+				// its way, and a provider that takes it a moment from
+				// now would be paid next to the one tried after it. Ask
+				// again; the answer counts from the minimum time on.
+				a.StatusTries++
+				s.history("attempt.status_not_found", fmt.Sprintf(
+					"status query: %s does not know attempt %s; the request may still be on its way, so this is believed only from %s on",
+					a.Provider, a.ID, believable.UTC().Format(time.RFC3339)))
+				s.schedule(minTime(s.at.Add(s.statusWait(a, e.Jitter)), believable))
+				return
+			}
+			// The provider never took it. Trying another one is safe.
 			s.failAttempt(a, CodeNotFoundAtProvider, "status query")
 		case AttemptAccepted:
 			// It was accepted and is now unknown to the provider. That
@@ -747,6 +768,19 @@ func (s *step) setAttemptOutcome(a *Attempt, e Event) {
 func (s *step) contradiction(detail string) {
 	s.verdict = Contradiction
 	s.history("provider_event.contradiction", detail)
+}
+
+// unknownSince is when an attempt became UNKNOWN, which is when the last
+// Initiate call for it ended. While an attempt is UNKNOWN only its count
+// of status questions is written, never its time, so UpdatedAt is that
+// moment.
+func (s *step) unknownSince(a *Attempt) time.Time { return a.UpdatedAt }
+
+func minTime(a, b time.Time) time.Time {
+	if b.Before(a) {
+		return b
+	}
+	return a
 }
 
 // statusWait is the wait before the next status question for an attempt

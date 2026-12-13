@@ -28,7 +28,7 @@ func TestDefaultsAreTheDocumentedOnes(t *testing.T) {
 		t.Errorf("topics and group = %q, %q, %q, %q", c.ProviderEventsTopic, c.ProviderEventsDLT, c.PaymentEventsTopic, c.ConsumerGroup)
 	}
 	if c.StatusAfter != 30*time.Second || c.PaymentDeadline != 15*time.Minute || c.Workers != 4 || c.ClaimTTL != time.Minute ||
-		c.CallTimeout != 10*time.Second || c.ShutdownTimeout != 25*time.Second {
+		c.CallTimeout != 10*time.Second || c.ShutdownTimeout != 25*time.Second || c.NotFoundAfter != 30*time.Second {
 		t.Errorf("%+v", c)
 	}
 	if err := validConfig().Validate(); err != nil {
@@ -46,6 +46,20 @@ func TestValidateNamesTheFieldOrTheGivenName(t *testing.T) {
 	err = c.ValidateAs(map[string]string{"ClaimTTL": "PAYD_CLAIM_TTL", "CallTimeout": "PAYD_CALL_TIMEOUT"})
 	if err == nil || !strings.Contains(err.Error(), "PAYD_CLAIM_TTL must be longer than PAYD_CALL_TIMEOUT") {
 		t.Errorf("by variable: %v", err)
+	}
+}
+
+func TestNotFoundAfterMustBePositive(t *testing.T) {
+	c := validConfig()
+	c.NotFoundAfter = -time.Second
+	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "NotFoundAfter must be a positive duration") {
+		t.Errorf("a negative time: %v", err)
+	}
+	// Longer than the payment's deadline is a choice, not a fault: then
+	// no "not found" for an unknown attempt is ever believed.
+	c.NotFoundAfter = 24 * time.Hour
+	if err := c.Validate(); err != nil {
+		t.Errorf("a time beyond the deadline was refused: %v", err)
 	}
 }
 

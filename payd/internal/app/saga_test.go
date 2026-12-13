@@ -292,7 +292,8 @@ func TestDeadlineExceededAsksForTheStatusBeforeAnythingElse(t *testing.T) {
 	everywhere(t, func(t *testing.T, f *fixture) {
 		f.gateway.ScriptInitiate("alpha", apptest.DeadlineExceeded())
 		f.gateway.ScriptStatus("alpha",
-			apptest.StatusError(), // the first question gets no answer either
+			apptest.StatusError(),                     // the first question gets no answer either
+			apptest.Status(domain.StatusNotFound, ""), // too early to be believed
 			apptest.Status(domain.StatusNotFound, ""))
 		p := f.create(domain.Deposit, "acc_1", 25000)
 
@@ -303,22 +304,73 @@ func TestDeadlineExceededAsksForTheStatusBeforeAnythingElse(t *testing.T) {
 			t.Fatal("the status was asked for with no wait at all")
 		}
 
-		f.env.pass(testPolicy().StatusAfter)
+		f.env.pass(testPolicy().UnknownRetry)
 		f.drain()
 		f.wantAttempts(p.ID, "alpha UNKNOWN") // still unknown after a question without answer
 		if f.gateway.StatusCalls(attempts[0].ID) != 1 {
 			t.Fatalf("the status was asked for %d times, want 1", f.gateway.StatusCalls(attempts[0].ID))
 		}
 
-		f.env.pass(testPolicy().StatusAfter)
+		// "Not found" a few seconds after the call timed out: the request
+		// may still be on its way to the provider. It is written down and
+		// asked again, and bravo is not tried.
+		f.env.pass(2 * testPolicy().UnknownRetry)
 		f.drain()
-		// The provider never took it. Only now is bravo tried.
+		d := f.wantState(p.ID, domain.PaymentProcessing)
+		f.wantAttempts(p.ID, "alpha UNKNOWN")
+		if f.gateway.StatusCalls(attempts[0].ID) != 2 {
+			t.Fatalf("the status was asked for %d times, want 2", f.gateway.StatusCalls(attempts[0].ID))
+		}
+		if !slices.Contains(historyTypes(d), "attempt.status_not_found") {
+			t.Errorf("the early \"not found\" is not in the history: %v", historyTypes(d))
+		}
+		if wait := d.Payment.NextActionAt.Sub(d.Attempts[0].UpdatedAt); wait > testPolicy().NotFoundAfter {
+			t.Errorf("the next question is %v after the attempt became unknown, later than the minimum time", wait)
+		}
+
+		// The provider still does not know it after the minimum time. It
+		// never took it. Only now is bravo tried.
+		f.env.pass(testPolicy().NotFoundAfter)
+		f.drain()
 		after := f.wantAttempts(p.ID, "alpha FAILED", "bravo ACCEPTED")
 		if after[0].FailureCode != domain.CodeNotFoundAtProvider {
 			t.Errorf("failure code %q", after[0].FailureCode)
 		}
 		if f.gateway.InitiateCalls(attempts[0].ID) != 1 {
 			t.Errorf("Initiate was repeated for an attempt whose outcome was unknown")
+		}
+	})
+}
+
+// The case the minimum time is there for. The call to alpha timed out
+// while the request was still on its way. A status question a moment
+// later is answered "not found", and then alpha takes the payment. Had the
+// first answer been believed, bravo would have it too.
+func TestAProviderThatTakesThePaymentAfterSayingNotFoundKeepsIt(t *testing.T) {
+	everywhere(t, func(t *testing.T, f *fixture) {
+		f.fund("acc_1", 50000)
+		f.gateway.ScriptInitiate("alpha", apptest.DeadlineExceeded())
+		f.gateway.ScriptStatus("alpha",
+			apptest.Status(domain.StatusNotFound, ""),
+			apptest.Status(domain.StatusSucceeded, ""))
+		p := f.create(domain.Withdrawal, "acc_1", 20000)
+		f.drain()
+
+		f.env.pass(testPolicy().UnknownRetry)
+		f.drain()
+		f.wantAttempts(p.ID, "alpha UNKNOWN")
+		f.wantBalance("acc_1", 30000, 20000) // the funds stay held
+
+		f.env.pass(testPolicy().StatusAfter)
+		f.drain()
+		f.wantState(p.ID, domain.PaymentCompleted)
+		f.wantAttempts(p.ID, "alpha SUCCEEDED")
+		f.wantTransfers(p.ID, "WITHDRAWAL_HOLD", "WITHDRAWAL_SETTLE")
+		f.wantBalance("acc_1", 30000, 0)
+		for _, r := range f.gateway.Requests() {
+			if r.PaymentID == p.ID && r.Provider != "alpha" {
+				t.Errorf("%s was asked to take a payment that alpha has", r.Provider)
+			}
 		}
 	})
 }
