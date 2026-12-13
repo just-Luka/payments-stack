@@ -5,6 +5,9 @@
 bin/
 .tools/
 
+# Failing cases the property tests write down
+testdata/rapid/
+
 # Local environment
 .env
 .env.*
