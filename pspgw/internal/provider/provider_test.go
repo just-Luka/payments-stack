@@ -251,6 +251,8 @@ func TestEventValidate(t *testing.T) {
 		"amount negative":        func(e *provider.Event) { e.AmountMinor = -5 },
 		"currency in lower case": func(e *provider.Event) { e.Currency = "eur" },
 		"no time":                func(e *provider.Event) { e.OccurredAt = time.Time{} },
+		"time in milliseconds":   func(e *provider.Event) { e.OccurredAt = time.Unix(1_800_000_000_000, 0) },
+		"time before 1970":       func(e *provider.Event) { e.OccurredAt = time.Unix(-1, 0).UTC() },
 		"no attempt id":          func(e *provider.Event) { e.AttemptID = "" },
 		"attempt id not a UUID":  func(e *provider.Event) { e.AttemptID = "attempt-1" },
 		"no payment id":          func(e *provider.Event) { e.PaymentID = "" },

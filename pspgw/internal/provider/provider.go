@@ -227,6 +227,11 @@ func (e *Event) Validate(providerName string) error {
 		return fail("currency", "is not three upper-case letters")
 	case e.OccurredAt.IsZero():
 		return fail("time of the event", "is missing")
+	case e.OccurredAt.Year() < 1970 || e.OccurredAt.Year() > 9999:
+		// A year of five digits cannot be written as RFC 3339, so the
+		// reader of the event could not parse it. Seconds mistaken for
+		// milliseconds give such a year.
+		return fail("time of the event", "is not between 1970 and 9999")
 	}
 	if e.AttemptID, ok = NormaliseUUID(e.AttemptID); !ok {
 		return fail("attempt id", "is not a UUID")
