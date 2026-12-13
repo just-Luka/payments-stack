@@ -1,0 +1,11 @@
+{
+  "version": "2026-12-01",
+  "routes": [
+    { "method": "CARD", "currency": "EUR", "providers": ["alpha", "bravo"] },
+    { "method": "CARD", "currency": "USD", "providers": ["alpha", "bravo"] },
+    { "method": "CARD", "currency": "GBP", "providers": ["alpha"] },
+    { "method": "BANK_TRANSFER", "currency": "EUR", "providers": ["bravo", "alpha"] },
+    { "method": "BANK_TRANSFER", "currency": "USD", "providers": ["bravo"] },
+    { "method": "EWALLET", "currency": "EUR", "providers": ["bravo"] }
+  ]
+}
