@@ -124,6 +124,7 @@ type fixture struct {
 	gateway *apptest.Gateway
 	metrics *apptest.Metrics
 	risk    *scriptedRisk
+	routes  domain.Routes
 	svc     *app.Service
 	keys    int
 	events  int
@@ -155,21 +156,34 @@ func newFixture(t tester, e *env) *fixture {
 		metrics: apptest.NewMetrics(),
 		risk:    &scriptedRisk{decision: app.RiskDecision{Allowed: true, Reason: "test"}},
 	}
-	f.svc, err = app.New(app.Config{
+	f.routes = routes
+	f.svc = f.service(nil)
+	return f
+}
+
+// service builds one more service on the fixture's store and gateway: a
+// second worker. tune may change its configuration.
+func (f *fixture) service(tune func(*app.Config)) *app.Service {
+	f.t.Helper()
+	cfg := app.Config{
 		Store:    f.store,
-		Outbox:   e.outbox,
+		Outbox:   f.env.outbox,
 		Gateway:  f.gateway,
-		Routes:   routes,
+		Routes:   f.routes,
 		Risk:     f.risk,
 		Policy:   testPolicy(),
 		Metrics:  f.metrics,
 		Jitter:   func() float64 { return 0.5 },
 		ClaimTTL: claimTTL,
-	})
-	if err != nil {
-		t.Fatal(err)
 	}
-	return f
+	if tune != nil {
+		tune(&cfg)
+	}
+	svc, err := app.New(cfg)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return svc
 }
 
 var ctx = context.Background()

@@ -20,6 +20,7 @@ A worker takes a due payment with `SELECT … FOR UPDATE SKIP LOCKED` and stamps
 - The state machine can be tested as a table of (state, event) pairs and with generated sequences, with no database and no clock.
 - The runner is code this project has to get right: the claim, the lease length, the check before the second write, back-off, shutdown. Each of these has a test, and each is a place a workflow engine would have covered.
 - A worker that stalls longer than its lease loses the claim. Another worker repeats the step. This is safe only because every step is idempotent: `Initiate` carries the attempt id, a transfer has a unique key.
+- Idempotence does not cover one case. By the time a stalled worker wakes up, the other worker may have moved the payment on to the next provider, and a call the first worker still sends would reach a provider the payment has left. So a worker checks on its own clock, before each call, that at least the time limit of a call is left of its claim, and calls nothing otherwise. That narrows the gap to a pause between the check and the sending of the request. It does not close it.
 - There is no view of running payments beyond SQL and the metrics, no versioning of running flows, and no timers finer than the polling interval.
 
 ## What a workflow engine would replace

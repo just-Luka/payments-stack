@@ -40,12 +40,26 @@ func TestValidateNamesTheFieldOrTheGivenName(t *testing.T) {
 	c := validConfig()
 	c.ClaimTTL, c.CallTimeout = 5*time.Second, 5*time.Second
 	err := c.Validate()
-	if err == nil || !strings.Contains(err.Error(), "ClaimTTL must be longer than CallTimeout") {
+	if err == nil || !strings.Contains(err.Error(), "ClaimTTL must be at least CallTimeout plus 2s") {
 		t.Errorf("by field: %v", err)
 	}
 	err = c.ValidateAs(map[string]string{"ClaimTTL": "PAYD_CLAIM_TTL", "CallTimeout": "PAYD_CALL_TIMEOUT"})
-	if err == nil || !strings.Contains(err.Error(), "PAYD_CLAIM_TTL must be longer than PAYD_CALL_TIMEOUT") {
+	if err == nil || !strings.Contains(err.Error(), "PAYD_CLAIM_TTL must be at least PAYD_CALL_TIMEOUT plus 2s") {
 		t.Errorf("by variable: %v", err)
+	}
+}
+
+// A worker calls only while a call's time is left of its claim. A claim
+// that is barely longer than a call would leave it no time to claim.
+func TestTheClaimMustLeaveRoomAroundACall(t *testing.T) {
+	c := validConfig()
+	c.ClaimTTL, c.CallTimeout = 6*time.Second, 5*time.Second
+	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "ClaimTTL must be at least") {
+		t.Errorf("a claim one second longer than a call: %v", err)
+	}
+	c.ClaimTTL = 7 * time.Second
+	if err := c.Validate(); err != nil {
+		t.Errorf("a claim two seconds longer than a call was refused: %v", err)
 	}
 }
 

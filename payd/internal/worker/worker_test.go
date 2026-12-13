@@ -3,6 +3,7 @@ package worker_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"runtime"
 	"strings"
 	"sync"
@@ -206,25 +207,30 @@ func TestRunnerBacksOffWhileTheDatabaseIsDownAndRecovers(t *testing.T) {
 	wait(time.Second)
 }
 
-// A claim that another worker took over is no failure: no pause.
-func TestRunnerDoesNotPauseAfterALostClaim(t *testing.T) {
-	noLeak(t)
-	var calls atomic.Int64
-	saga := sagaFunc(func(context.Context) (app.Advance, error) {
-		if calls.Add(1) <= 50 {
-			return app.Advance{Claimed: true}, app.ErrClaimLost
-		}
-		return app.Advance{}, nil
-	})
-	stop := make(chan struct{})
-	begun := time.Now()
-	wait := started(context.Background(), t, newRunner(t, worker.RunnerConfig{Saga: saga, Workers: 1, BackoffMin: time.Second}).Run, stop)
-	eventually(t, "fifty lost claims passed", func() bool { return calls.Load() > 50 })
-	if took := time.Since(begun); took > 900*time.Millisecond {
-		t.Errorf("fifty lost claims took %s: the runner paused", took)
+// A claim that another worker took over is no failure, and neither is a
+// claim that this worker was too slow to use: no pause.
+func TestRunnerDoesNotPauseAfterAClaimThatIsGone(t *testing.T) {
+	for _, gone := range []error{app.ErrClaimLost, app.ErrClaimExpiring} {
+		t.Run(gone.Error(), func(t *testing.T) {
+			noLeak(t)
+			var calls atomic.Int64
+			saga := sagaFunc(func(context.Context) (app.Advance, error) {
+				if calls.Add(1) <= 50 {
+					return app.Advance{Claimed: true}, fmt.Errorf("payment 1: %w", gone)
+				}
+				return app.Advance{}, nil
+			})
+			stop := make(chan struct{})
+			begun := time.Now()
+			wait := started(context.Background(), t, newRunner(t, worker.RunnerConfig{Saga: saga, Workers: 1, BackoffMin: time.Second}).Run, stop)
+			eventually(t, "fifty claims that were gone passed", func() bool { return calls.Load() > 50 })
+			if took := time.Since(begun); took > 900*time.Millisecond {
+				t.Errorf("fifty such claims took %s: the runner paused", took)
+			}
+			close(stop)
+			wait(time.Second)
+		})
 	}
-	close(stop)
-	wait(time.Second)
 }
 
 // The shutdown rule: after stop a worker claims nothing new, and the step

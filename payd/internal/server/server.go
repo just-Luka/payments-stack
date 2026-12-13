@@ -99,7 +99,7 @@ type Config struct {
 	// Workers is the number of payments advanced at once.
 	Workers int
 	// ClaimTTL is how long a worker's claim on a payment lasts if the
-	// worker dies with it. Longer than CallTimeout.
+	// worker dies with it. At least CallTimeout plus two seconds.
 	ClaimTTL time.Duration
 	// CallTimeout bounds one call to the gateway.
 	CallTimeout time.Duration
@@ -250,10 +250,12 @@ func (c Config) ValidateAs(names map[string]string) error {
 	if c.DrainDelay < 0 {
 		fault("%s must be a duration such as 5s, not a negative one", n("DrainDelay"))
 	}
-	if c.CallTimeout > 0 && c.ClaimTTL > 0 && c.ClaimTTL <= c.CallTimeout {
+	if c.CallTimeout > 0 && c.ClaimTTL > 0 && c.ClaimTTL < c.CallTimeout+callMargin {
 		// A claim that ran out during a call would let a second worker
-		// repeat the call while the first still waits for its answer.
-		fault("%s must be longer than %s", n("ClaimTTL"), n("CallTimeout"))
+		// repeat the call while the first still waits for its answer. So
+		// a worker calls only while a call's time is left of its claim,
+		// and the claim must leave it room to get that far.
+		fault("%s must be at least %s plus %s", n("ClaimTTL"), n("CallTimeout"), callMargin)
 	}
 	if c.CallTimeout > 0 && c.ShutdownTimeout > 0 && c.ShutdownTimeout < c.CallTimeout+2*callMargin {
 		fault("%s must be at least %s plus %s, or no call in flight could finish during a shutdown",

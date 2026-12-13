@@ -278,7 +278,20 @@ type outsideCall struct {
 // The context should outlive a shutdown signal by the time of one call, so
 // that an answer already on its way can still be stored.
 //
-// ErrClaimLost means another worker took the payment over; it is not a
+// A worker can also stand still, for example in a long pause of the
+// process. If that outlasts the claim, another worker carries the payment
+// on, perhaps to another provider, and a call made on waking up would
+// reach a provider the payment has left. So the worker measures its claim
+// on its own clock, from before the transaction that took or renewed it,
+// and makes a call only while at least the time limit of a call is left.
+// The call is then over before the claim is. This narrows the gap to a
+// pause between that check and the sending of the request, which the
+// call's own deadline bounds; it cannot close it. The clock is the
+// monotonic one of the process, which may not count the time a whole
+// machine was suspended.
+//
+// ErrClaimLost means another worker took the payment over, and
+// ErrClaimExpiring that this worker was too slow to call. Neither is a
 // failure of the payment.
 func (s *Service) AdvancePayment(ctx context.Context) (Advance, error) {
 	token := s.cfg.IDs.NewID()
@@ -287,6 +300,9 @@ func (s *Service) AdvancePayment(ctx context.Context) (Advance, error) {
 		call *outsideCall
 		obs  observations
 	)
+	// Read before the transaction: the claim then lasts at least as long
+	// as this worker believes.
+	claimed := s.cfg.Clock.Now()
 	err := s.cfg.Store.InTx(ctx, func(tx Tx) error {
 		out, call, obs = Advance{}, nil, observations{}
 		p, attempts, found, err := tx.ClaimDue(ctx, token, s.cfg.ClaimTTL)
@@ -307,11 +323,19 @@ func (s *Service) AdvancePayment(ctx context.Context) (Advance, error) {
 	s.report(ctx, obs)
 
 	for call != nil {
+		if left := s.cfg.ClaimTTL - s.cfg.Clock.Now().Sub(claimed); left < s.cfg.CallTimeout {
+			// Nothing is called and nothing is stored. Releasing the
+			// claim is not this worker's to do any more either: it runs
+			// out, or it is another worker's already.
+			return out, fmt.Errorf("payment %s: %w (%s of %s left, a call may take %s)",
+				out.PaymentID, ErrClaimExpiring, max(left, 0).Round(time.Millisecond), s.cfg.ClaimTTL, s.cfg.CallTimeout)
+		}
 		event := s.perform(ctx, *call) // no transaction is open here
 		out.Calls++
 		mayCallAgain := out.Calls < s.cfg.MaxCalls
 
 		var next *outsideCall
+		renewed := s.cfg.Clock.Now() // the transaction below renews the claim
 		err := s.cfg.Store.InTx(ctx, func(tx Tx) error {
 			next, obs = nil, observations{}
 			p, attempts, err := tx.LockClaimed(ctx, out.PaymentID, token, s.cfg.ClaimTTL)
@@ -337,7 +361,7 @@ func (s *Service) AdvancePayment(ctx context.Context) (Advance, error) {
 			return out, fmt.Errorf("payment %s: %w", out.PaymentID, err)
 		}
 		s.report(ctx, obs)
-		call = next
+		call, claimed = next, renewed
 	}
 	return out, nil
 }
@@ -369,6 +393,10 @@ func (s *Service) planCall(ctx context.Context, tx Tx, res domain.Result, token 
 
 // perform makes one call to the outside and turns its answer into an
 // event for the state machine. It never fails: no answer is an answer too.
+//
+// The time limit starts here, before anything else. A worker that is
+// paused between this line and the sending of the request finds its
+// deadline passed, and the request does not go out.
 func (s *Service) perform(ctx context.Context, c outsideCall) domain.Event {
 	ctx, cancel := context.WithTimeout(ctx, s.cfg.CallTimeout)
 	defer cancel()

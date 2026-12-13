@@ -108,6 +108,13 @@ func (r *Runner) loop(ctx, work context.Context, stop <-chan struct{}) {
 			r.cfg.Logger.InfoContext(ctx, "a claim was taken over by another worker", slog.Any("error", err))
 			pause = 0
 			continue
+		case errors.Is(err, app.ErrClaimExpiring):
+			// This worker stood still for most of its claim and made no
+			// call. The payment waits for the claim to run out. Worth a
+			// warning: something held the process up.
+			r.cfg.Logger.WarnContext(ctx, "a worker was too slow for its claim and made no call", slog.Any("error", err))
+			pause = 0
+			continue
 		case work.Err() != nil:
 			// The step was cut off by the shutdown. Its claim runs out,
 			// and the next owner repeats the step.

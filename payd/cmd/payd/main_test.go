@@ -140,7 +140,7 @@ func TestLoadConfigNamesEveryFault(t *testing.T) {
 		{"workers not a number", with(map[string]string{envWorkers: "many"}), []string{envWorkers}},
 		{"no workers", with(map[string]string{envWorkers: "0"}), []string{envWorkers}},
 		{"too many workers", with(map[string]string{envWorkers: "100000"}), []string{envWorkers}},
-		{"claim not longer than a call", with(map[string]string{envClaimTTL: "10s"}), []string{envClaimTTL + " must be longer than " + envCallTimeout}},
+		{"claim not longer than a call", with(map[string]string{envClaimTTL: "10s"}), []string{envClaimTTL + " must be at least " + envCallTimeout + " plus 2s"}},
 		{"a zero time for \"not found\"", with(map[string]string{envNotFoundAfter: "0s"}), []string{envNotFoundAfter + " must be a positive duration"}},
 		{"a time for \"not found\" without unit", with(map[string]string{envNotFoundAfter: "30"}), []string{envNotFoundAfter + " must be a duration"}},
 		{"shutdown shorter than a call", with(map[string]string{envShutdownTimeout: "10s"}), []string{envShutdownTimeout + " must be at least " + envCallTimeout}},

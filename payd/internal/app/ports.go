@@ -33,6 +33,10 @@ var (
 	// ErrClaimLost: the worker's claim on a payment is no longer its own.
 	// What it wanted to store is dropped; the new owner carries on.
 	ErrClaimLost = errors.New("the claim on the payment was lost")
+	// ErrClaimExpiring: the worker was so slow that too little of its
+	// claim is left for a call. It made no call and stored nothing; the
+	// claim runs out and the next owner carries on.
+	ErrClaimExpiring = errors.New("too little of the claim on the payment is left for a call")
 	// ErrProviderUnavailable: the provider did not take the request. A
 	// ProviderGateway returns it (wrapped or not) for the gRPC status
 	// UNAVAILABLE and for nothing else. Every other error means that the

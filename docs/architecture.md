@@ -119,7 +119,7 @@ Attempt states: `INITIATING` (the row is written before the provider is called),
 
 The state machine is a pure function in `internal/domain`: state and event in, new state and a list of effects out. The runner executes effects.
 
-A worker claims a due payment in a short transaction (`FOR UPDATE SKIP LOCKED`, a `claimed_until` stamp from the database clock and a fresh `claim_token`), calls the gateway with no transaction open, then stores the result in a second transaction that checks the token is still on the row. The token is what is checked, not the time: a claim that has run out but was not taken over is still its owner's. A worker whose claim was taken over stores nothing. If an answer cannot be stored, the claim is left to run out (one minute by default) before anyone calls again.
+A worker claims a due payment in a short transaction (`FOR UPDATE SKIP LOCKED`, a `claimed_until` stamp from the database clock and a fresh `claim_token`), calls the gateway with no transaction open, then stores the result in a second transaction that checks the token is still on the row. The token is what is checked, not the time: a claim that has run out but was not taken over is still its owner's. A worker whose claim was taken over stores nothing. Before each call the worker also checks on its own clock that at least the time limit of a call (`PAYD_CALL_TIMEOUT`) is left of its claim; if not, it calls nothing and leaves the claim to run out. If an answer cannot be stored, the claim is left to run out (one minute by default) before anyone calls again.
 
 Every payment that is not final has a `next_action_at`. Retries, status questions and the deadline are all such times, and the same claim query finds them; nothing sleeps.
 
@@ -205,7 +205,7 @@ Dependencies point inwards: `adapters, worker → app → domain`. SQL is writte
 | `PAYD_STATUS_AFTER`, `PAYD_PAYMENT_DEADLINE` | `30s`, `15m` | |
 | `PAYD_NOT_FOUND_AFTER` | `30s` | how long an attempt must have been `UNKNOWN` before a provider's `NOT_FOUND` is believed. It must be longer than the gateway's `PSPGW_PROVIDER_TIMEOUT`, with a margin for what a provider may still do with a request after that. At or above the payment deadline no `NOT_FOUND` for an unknown attempt is ever believed: such a payment goes to review at its deadline |
 | `PAYD_WORKERS` | `4` | 1 to 256 |
-| `PAYD_CALL_TIMEOUT`, `PAYD_CLAIM_TTL` | `10s`, `1m` | the claim must outlast a call |
+| `PAYD_CALL_TIMEOUT`, `PAYD_CLAIM_TTL` | `10s`, `1m` | the claim is at least the call timeout plus 2 s |
 | `PAYD_POLL_INTERVAL`, `PAYD_PUBLISH_TIMEOUT` | `200ms`, `5s` | |
 | `PAYD_SHUTDOWN_TIMEOUT`, `PAYD_DRAIN_DELAY` | `25s`, `0s` | the shutdown time is at least the call timeout plus 4 s |
 | `PAYD_LOG_LEVEL` | `info` | |
@@ -220,6 +220,7 @@ On a stop signal: readiness fails, the drain delay passes, the HTTP server stops
 - `/readyz` is true before the consumer has its partitions.
 - `payd` reads `UNAVAILABLE` as "not taken" only with the gateway's mark. A gateway built before the mark existed sends none, so every such answer is read as unknown and those payments wait for a status answer instead of falling back. Update the gateway before `payd`.
 - `PAYD_NOT_FOUND_AFTER` is a judgement, not a proof. A provider that takes a request later than that after the call for it ended, and had answered `NOT_FOUND` until then, can still be paid next to the provider tried after it. The time has to cover the longest a provider may hold a request it has not yet recorded.
+- A worker checks its claim on the monotonic clock of its process. That clock may not count the time a whole machine was suspended, so a worker frozen that way can still call after its claim ran out.
 - No TLS or SASL options for Kafka or the gateway. No per-step time limit against a database connection that accepts and never answers.
 - Tested with one Kafka broker and one PostgreSQL node.
 - A gateway that cannot be reached for more than a few seconds fails the payments started during it with `provider_unavailable`: each provider of the route is tried four times in about three and a half seconds and then given up. Those calls were never sent, so no provider was asked and no money moves: this is safe, but it is not kind. A call that was on its way when the gateway went away is different: its outcome is unknown, so the status is asked first, as soon as the gateway is back, and the payment falls back only on the provider's own word. Attempts a provider had already accepted wait and finish then too.
@@ -345,6 +346,7 @@ Nobody creates topics at run time. The Compose stack creates all three with an i
 | Concurrency | A provider event and the sweeper act on one payment at once | Both take the payment's row lock; the second sees the new state and does nothing. |
 | Concurrency | A provider event is consumed while the answer to `Initiate` is still on its way | The event is applied. The late answer does not move the attempt back. |
 | Concurrency | A worker's claim runs out during a call and another worker repeats the step | The first worker's result is dropped. The provider saw the same attempt id twice and answered the same. |
+| Concurrency | A worker stands still for longer than its claim and wakes up before its call | It checks its own clock before each call, finds less than a call's time left of the claim, and calls nothing. Without the check it would call a provider the payment may have left. |
 | Concurrency | Two `payd` instances | Claims with `SKIP LOCKED` and `claimed_until` for the saga and for the outbox. |
 | Concurrency | The consumer group rebalances in the middle of a record | The record is processed again by the new owner; see idempotency. |
 | Shutdown | `SIGTERM` during a provider call | The call finishes or times out; the claim is released; no goroutine is left running. |
