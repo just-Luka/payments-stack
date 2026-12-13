@@ -70,7 +70,7 @@ Create request:
 |---|---|---|
 | `account_id` | string | required, 1 to 64 characters of `[A-Za-z0-9_-]` |
 | `direction` | enum | `DEPOSIT` or `WITHDRAWAL` |
-| `amount_minor` | integer | greater than 0 |
+| `amount_minor` | integer | 1 to 1000000000000000 (10^15) |
 | `currency` | string | three upper-case letters |
 | `method` | enum | `CARD`, `BANK_TRANSFER` or `EWALLET` |
 | `instrument_token` | string | required, 8 to 128 visible ASCII characters; never returned and never logged in full |
@@ -224,6 +224,7 @@ On a stop signal: readiness fails, the drain delay passes, the HTTP server stops
 - No TLS or SASL options for Kafka or the gateway. No per-step time limit against a database connection that accepts and never answers.
 - Tested with one Kafka broker and one PostgreSQL node.
 - A gateway that cannot be reached for more than a few seconds fails the payments started during it with `provider_unavailable`: each provider of the route is tried four times in about three and a half seconds and then given up. Those calls were never sent, so no provider was asked and no money moves: this is safe, but it is not kind. A call that was on its way when the gateway went away is different: its outcome is unknown, so the status is asked first, as soon as the gateway is back, and the payment falls back only on the provider's own word. Attempts a provider had already accepted wait and finish then too.
+- The limit on `amount_minor` bounds one payment, not a balance. A balance that would pass the largest 64-bit integer (more than nine thousand payments of the largest amount on one account, or on one provider's clearing account) makes the booking fail on every try; the consumer then retries that event without end and its partition waits.
 
 ## `pspgw`: the provider gateway
 

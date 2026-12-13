@@ -85,8 +85,8 @@ func check(schema map[string]any, v any, path string) error {
 			err = checkPattern(arg, v)
 		case "minLength", "maxLength":
 			err = checkLength(keyword, arg, v)
-		case "minimum":
-			err = checkMinimum(arg, v)
+		case "minimum", "maximum":
+			err = checkBound(keyword, arg, v)
 		case "format":
 			err = checkFormat(arg, v)
 		default:
@@ -244,12 +244,12 @@ func checkLength(keyword string, arg, v any) error {
 	return nil
 }
 
-func checkMinimum(arg, v any) error {
+func checkBound(keyword string, arg, v any) error {
 	n, ok := v.(json.Number)
 	if !ok {
 		return nil
 	}
-	limit, err := intArg("minimum", arg)
+	limit, err := intArg(keyword, arg)
 	if err != nil {
 		return err
 	}
@@ -257,8 +257,11 @@ func checkMinimum(arg, v any) error {
 	if err != nil {
 		return fmt.Errorf("not an integer that fits 64 bits: %w", err)
 	}
-	if value < limit {
+	if keyword == "minimum" && value < limit {
 		return fmt.Errorf("must be at least %d", limit)
+	}
+	if keyword == "maximum" && value > limit {
+		return fmt.Errorf("must be at most %d", limit)
 	}
 	return nil
 }

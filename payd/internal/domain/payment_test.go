@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"strings"
 	"testing"
 
@@ -40,6 +41,8 @@ func TestValidateNew(t *testing.T) {
 		{"unknown direction", func(p *domain.Payment) { p.Direction = "REFUND" }, "direction"},
 		{"amount of zero", func(p *domain.Payment) { p.AmountMinor = 0 }, "amount_minor"},
 		{"negative amount", func(p *domain.Payment) { p.AmountMinor = -1 }, "amount_minor"},
+		{"amount one above the largest", func(p *domain.Payment) { p.AmountMinor = domain.MaxAmountMinor + 1 }, "amount_minor"},
+		{"largest 64-bit amount", func(p *domain.Payment) { p.AmountMinor = math.MaxInt64 }, "amount_minor"},
 		{"no currency", func(p *domain.Payment) { p.Currency = "" }, "currency"},
 		{"currency in lower case", func(p *domain.Payment) { p.Currency = "eur" }, "currency"},
 		{"currency of four letters", func(p *domain.Payment) { p.Currency = "EURO" }, "currency"},
@@ -101,9 +104,13 @@ func TestBoundsOfTheLimits(t *testing.T) {
 	if err := p.ValidateNew(); err != nil {
 		t.Errorf("the longest allowed values were refused: %v", err)
 	}
-	p.AccountID, p.InstrumentToken = "a", "12345678"
+	p.AmountMinor = domain.MaxAmountMinor
 	if err := p.ValidateNew(); err != nil {
-		t.Errorf("the shortest allowed values were refused: %v", err)
+		t.Errorf("the longest allowed values and the largest amount were refused: %v", err)
+	}
+	p.AccountID, p.InstrumentToken, p.AmountMinor = "a", "12345678", 1
+	if err := p.ValidateNew(); err != nil {
+		t.Errorf("the shortest allowed values and the smallest amount were refused: %v", err)
 	}
 }
 

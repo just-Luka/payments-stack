@@ -85,6 +85,22 @@ func TestViolationsAreFound(t *testing.T) {
 	}
 }
 
+func TestTheLargestAmountOfAPaymentEvent(t *testing.T) {
+	schema := read(t, "payment-event.v1.schema.json")
+	valid := string(read(t, "examples/payment-event.completed.json"))
+	const amount = `"amount_minor": 25000`
+
+	largest := strings.Replace(valid, amount, `"amount_minor": 1000000000000000`, 1)
+	if err := schemacheck.Validate(schema, []byte(largest)); err != nil {
+		t.Errorf("the largest amount: Validate() = %v, want nil", err)
+	}
+	tooLarge := strings.Replace(valid, amount, `"amount_minor": 1000000000000001`, 1)
+	const want = "$.amount_minor: must be at most 1000000000000000"
+	if err := schemacheck.Validate(schema, []byte(tooLarge)); err == nil || !strings.Contains(err.Error(), want) {
+		t.Errorf("one above the largest amount: Validate() = %v, want an error containing %q", err, want)
+	}
+}
+
 func TestUnknownSchemaKeywordIsAnError(t *testing.T) {
 	err := schemacheck.Validate([]byte(`{"type": "object", "maxProperties": 1}`), []byte(`{}`))
 	if err == nil || !strings.Contains(err.Error(), "maxProperties") {

@@ -13,7 +13,7 @@
     "payment_id": { "type": "string", "format": "uuid" },
     "account_id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$" },
     "direction": { "enum": ["DEPOSIT", "WITHDRAWAL"] },
-    "amount_minor": { "type": "integer", "minimum": 1 },
+    "amount_minor": { "type": "integer", "minimum": 1, "maximum": 1000000000000000 },
     "currency": { "type": "string", "pattern": "^[A-Z]{3}$" },
     "state": { "enum": ["CREATED", "PROCESSING", "COMPLETED", "FAILED", "NEEDS_REVIEW"] },
     "provider": { "type": "string", "description": "The provider of the attempt that decided the outcome. Absent while none was chosen." },

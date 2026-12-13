@@ -365,6 +365,7 @@ func TestRequestsThatAreRefused(t *testing.T) {
 		{"amount with a fraction", replace(`100`, `100.5`), "amount_minor"},
 		{"amount with an exponent", replace(`100`, `1e2`), "amount_minor"},
 		{"amount beyond int64", replace(`100`, `9223372036854775808`), "amount_minor"},
+		{"amount above the largest allowed", replace(`100`, `1000000000000001`), "amount_minor"},
 		{"amount zero", replace(`100`, `0`), "amount_minor"},
 		{"amount negative", replace(`100`, `-100`), "amount_minor"},
 		{"amount null", replace(`100`, `null`), "amount_minor"},

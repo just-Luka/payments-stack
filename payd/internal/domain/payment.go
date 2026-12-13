@@ -160,6 +160,13 @@ const (
 	maxInstrumentTokenLength = 128
 )
 
+// MaxAmountMinor is the largest amount of one payment, in minor units.
+// Balances are 64-bit integers: without a limit one payment could push a
+// balance past the largest of them, and the transaction that books it
+// would fail on every retry. The limit leaves room for about nine thousand
+// payments of this size on one account.
+const MaxAmountMinor int64 = 1_000_000_000_000_000
+
 // ValidationError names the first field that broke a rule.
 type ValidationError struct {
 	Field  string
@@ -184,6 +191,8 @@ func (p Payment) ValidateNew() error {
 		return invalid("direction", "must be DEPOSIT or WITHDRAWAL")
 	case p.AmountMinor <= 0:
 		return invalid("amount_minor", "must be greater than 0")
+	case p.AmountMinor > MaxAmountMinor:
+		return invalid("amount_minor", fmt.Sprintf("must be at most %d", MaxAmountMinor))
 	case p.Currency == "":
 		return invalid("currency", "is required")
 	case !ValidCurrency(p.Currency):
