@@ -64,6 +64,17 @@ const (
 // call to a provider.
 const answerMargin = 2 * time.Second
 
+// The gateway puts this trailer on the UNAVAILABLE that is its own word,
+// "the provider did not take the request", and on nothing else. The gRPC
+// library on the caller's side makes up UNAVAILABLE too, for a connection
+// that broke in the middle of a call, and so can a proxy between the two.
+// Neither can add this trailer, so the caller falls back to another
+// provider only when it sees it.
+const (
+	NotTakenTrailer = "x-pspgw-status"
+	NotTaken        = "not-taken"
+)
+
 // Metrics is what the adapter reports.
 type Metrics interface {
 	ProviderRequest(provider, call, outcome string, d time.Duration)
@@ -313,7 +324,8 @@ func failureOutcome(err error) string {
 }
 
 // toStatus maps a failed call to the two codes the payments core tells
-// apart. UNAVAILABLE promises that the provider did not take the request.
+// apart. UNAVAILABLE with the trailer NotTakenTrailer promises that the
+// provider did not take the request.
 // Everything else is DEADLINE_EXCEEDED, whatever went wrong and however
 // long it took: the outcome is unknown and only a status query can tell.
 //
@@ -328,6 +340,11 @@ func (s *service) toStatus(ctx context.Context, name, call, attemptID string, er
 		slog.Any("error", err),
 	)
 	if notTaken {
+		// Without the mark the caller reads this answer as unknown, which
+		// is the safe side, so a mark that cannot be set is only logged.
+		if err := grpc.SetTrailer(ctx, metadata.Pairs(NotTakenTrailer, NotTaken)); err != nil {
+			s.log.ErrorContext(ctx, "the not-taken mark could not be set", slog.Any("error", err))
+		}
 		return status.Error(codes.Unavailable, "the provider did not take the request; safe to retry or to use another provider")
 	}
 	return status.Error(codes.DeadlineExceeded, "the outcome at the provider is unknown; ask GetStatus")

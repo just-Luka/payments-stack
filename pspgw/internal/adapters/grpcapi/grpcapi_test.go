@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -434,13 +435,22 @@ func TestProviderErrorsBecomeTheTwoCodesOfTheContract(t *testing.T) {
 			f := newFixture(t)
 			f.alpha.err = tt.err
 
-			_, err := f.client.Initiate(authed(context.Background()), validInitiate())
+			var initiateTrailer, statusTrailer metadata.MD
+			_, err := f.client.Initiate(authed(context.Background()), validInitiate(), grpc.Trailer(&initiateTrailer))
 			if status.Code(err) != tt.code {
 				t.Errorf("Initiate: code = %v, want %v", status.Code(err), tt.code)
 			}
-			_, statusErr := f.client.GetStatus(authed(context.Background()), &providerv1.GetStatusRequest{AttemptId: attemptID, Provider: "alpha"})
+			_, statusErr := f.client.GetStatus(authed(context.Background()), &providerv1.GetStatusRequest{AttemptId: attemptID, Provider: "alpha"}, grpc.Trailer(&statusTrailer))
 			if status.Code(statusErr) != tt.code {
 				t.Errorf("GetStatus: code = %v, want %v", status.Code(statusErr), tt.code)
+			}
+			// The mark is what tells the caller that this UNAVAILABLE is the
+			// gateway's own word. Nothing else may carry it.
+			for call, trailer := range map[string]metadata.MD{"Initiate": initiateTrailer, "GetStatus": statusTrailer} {
+				marked := slices.Equal(trailer.Get(grpcapi.NotTakenTrailer), []string{grpcapi.NotTaken})
+				if want := tt.code == codes.Unavailable; marked != want {
+					t.Errorf("%s: trailer %s = %v, marked as not taken = %v, want %v", call, grpcapi.NotTakenTrailer, trailer.Get(grpcapi.NotTakenTrailer), marked, want)
+				}
 			}
 			// The cause may name hosts. It goes to the log, not to the caller.
 			for _, e := range []error{err, statusErr} {
