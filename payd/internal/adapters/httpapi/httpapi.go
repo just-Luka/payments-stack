@@ -245,7 +245,11 @@ func (a *API) createPayment(w http.ResponseWriter, r *http.Request) {
 		a.writeUseCaseError(w, r, err)
 		return
 	}
-	logField(r, slog.String("account_id", req.AccountID))
+	// Only what has the form of an account id is logged: anything else is
+	// the caller's text, and nobody knows what a caller put there.
+	if domain.ValidAccountID(req.AccountID) {
+		logField(r, slog.String("account_id", req.AccountID))
+	}
 
 	result, err := a.cfg.Payments.CreatePayment(r.Context(), req)
 	if err != nil {

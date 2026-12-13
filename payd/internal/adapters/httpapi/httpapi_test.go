@@ -820,6 +820,26 @@ func TestLogLinesCarryThePaymentIDAndNoSecrets(t *testing.T) {
 	}
 }
 
+// A caller that fills the fields wrongly may put anything where the account
+// belongs. Only a text that has the form of an account id is logged.
+func TestAnAccountThatIsNotAnAccountIDStaysOutOfTheLog(t *testing.T) {
+	h := newHarness(t, nil)
+	const pasted = "4111 1111 1111 1111"
+	a := h.post("key-1", strings.Replace(depositBody(100), `"acc-1"`, `"`+pasted+`"`, 1))
+	wantStatus(t, a, http.StatusBadRequest, "INVALID_ARGUMENT")
+
+	lines := h.logLines()
+	if len(lines) != 1 {
+		t.Fatalf("got %d request lines, want 1\n%s", len(lines), h.logs.String())
+	}
+	if got, logged := lines[0]["account_id"]; logged {
+		t.Errorf("account_id %q is in the log line of a request that was refused for it", got)
+	}
+	if strings.Contains(h.logs.String(), pasted) {
+		t.Errorf("the log holds the caller's text:\n%s", h.logs.String())
+	}
+}
+
 func TestRefusedTokensAndProbesAreLoggedAtDebugOnly(t *testing.T) {
 	h := newHarness(t, nil)
 	r := createRequest("key-1", depositBody(100))
