@@ -30,8 +30,10 @@ spec:
     spec:
       # payd never calls the Kubernetes API.
       automountServiceAccountToken: false
-      # Longer than PAYD_SHUTDOWN_TIMEOUT (25s): a provider call in flight
-      # may finish and its answer be stored before the pod is killed.
+      # Longer than PAYD_DRAIN_DELAY (5s) plus PAYD_SHUTDOWN_TIMEOUT (25s).
+      # During the delay /readyz already fails, so the pod leaves the
+      # Service before it stops taking calls; then a provider call in
+      # flight may finish and its answer be stored before the pod is killed.
       terminationGracePeriodSeconds: 40
       securityContext:
         runAsNonRoot: true
