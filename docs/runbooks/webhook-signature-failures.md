@@ -21,11 +21,15 @@ curl -s http://localhost:9190/api/v1/query --data-urlencode 'query=sum by (provi
 - All webhooks of one provider fail and none is published: the secret or a clock.
 - A few fail beside many that pass: someone else is calling, or the provider repeats very old deliveries.
 
-The gateway logs each refusal with its reason at level `debug`. Turn that on for a while (`PSPGW_LOG_LEVEL=debug`), then:
+The gateway logs each refusal with its reason at level `debug`. Turn that on for a while, then read the log; the last line sets the level back:
 
 ```
+PSPGW_LOG_LEVEL=debug docker compose up -d pspgw
 docker compose logs --tail=200 pspgw | grep 'webhook refused'
+docker compose up -d pspgw
 ```
+
+The gateway starts again each time, which takes a few seconds; providers send again what was refused meanwhile.
 
 The clocks. The gateway's log lines carry its time in UTC; compare with a clock you trust:
 

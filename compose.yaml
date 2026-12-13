@@ -138,6 +138,7 @@ services:
       # "hang" scenario shows after two seconds. The gateway's own default,
       # and a sensible value against a real provider, is 5s.
       PSPGW_PROVIDER_TIMEOUT: ${PSPGW_PROVIDER_TIMEOUT:-2s}
+      PSPGW_LOG_LEVEL: ${PSPGW_LOG_LEVEL:-info}
     depends_on:
       # The gateway is ready only when its topic exists, and it never creates it.
       kafka-init:
@@ -178,6 +179,7 @@ services:
       # goes to NEEDS_REVIEW. The service's default is 15m; with it the
       # "stuck" scenario of the demo would take a quarter of an hour.
       PAYD_PAYMENT_DEADLINE: ${PAYD_PAYMENT_DEADLINE:-30s}
+      PAYD_LOG_LEVEL: ${PAYD_LOG_LEVEL:-info}
     depends_on:
       postgres:
         condition: service_healthy
