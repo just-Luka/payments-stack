@@ -1,0 +1,11 @@
+# Read by BuildKit for payd/Dockerfile. Paths are relative to the build
+# context, which is the repository root. Everything is left out except
+# what the Dockerfile copies.
+*
+!go.mod
+!go.sum
+!gen
+!payd
+**/*_test.go
+**/Dockerfile*
+**/*.md
