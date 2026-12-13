@@ -66,6 +66,56 @@ func TestInvalidProviderEventsAreRefusedAndLeaveNothing(t *testing.T) {
 	})
 }
 
+// The schema of the events counts characters, and the consumer checks with
+// it. The second check must count the same way, or an event the schema
+// allows ends as a dead letter.
+func TestProviderEventLengthsAreCountedInCharacters(t *testing.T) {
+	const twoBytes = "é"
+	everywhere(t, func(t *testing.T, f *fixture) {
+		p := f.create(domain.Deposit, "acc_1", 25000)
+		f.drain()
+		a := f.live(p.ID)
+
+		tooLong := map[string]func(*app.ProviderEvent){
+			"event id of 201 characters":     func(e *app.ProviderEvent) { e.EventID = "alpha:" + strings.Repeat(twoBytes, 195) },
+			"provider ref of 129 characters": func(e *app.ProviderEvent) { e.ProviderRef = strings.Repeat(twoBytes, 129) },
+			"failure code of 65 characters":  func(e *app.ProviderEvent) { e.FailureCode = strings.Repeat(twoBytes, 65) },
+		}
+		for name, change := range tooLong {
+			e := f.eventFor(p, a, "PENDING")
+			change(&e)
+			if result, err := f.svc.ApplyProviderEvent(ctx, e); err != nil || result.Outcome != app.EventInvalid {
+				t.Errorf("%s: %+v, %v; want invalid", name, result, err)
+			}
+		}
+
+		// The longest the schema allows, all of it outside ASCII: twice
+		// as many bytes as characters.
+		e := f.eventFor(p, a, "FAILED")
+		e.EventID = "alpha:" + strings.Repeat(twoBytes, 194)
+		e.ProviderRef = strings.Repeat(twoBytes, 128)
+		e.FailureCode = strings.Repeat(twoBytes, 64)
+		result, err := f.svc.ApplyProviderEvent(ctx, e)
+		if err != nil || result.Outcome != app.EventApplied {
+			t.Fatalf("the longest valid event: %+v, %v; want applied", result, err)
+		}
+		var stored domain.Attempt
+		for _, attempt := range f.get(p.ID).Attempts {
+			if attempt.ID == a.ID {
+				stored = attempt
+			}
+		}
+		if stored.ProviderRef != e.ProviderRef || stored.FailureCode != e.FailureCode {
+			t.Errorf("stored reference of %d bytes and code of %d bytes, want %d and %d: nothing may be cut",
+				len(stored.ProviderRef), len(stored.FailureCode), len(e.ProviderRef), len(e.FailureCode))
+		}
+		// The inbox holds the long id: the copy is a duplicate.
+		if got := f.apply(e); got != app.EventDuplicate {
+			t.Errorf("the copy of the event was %s, want duplicate", got)
+		}
+	})
+}
+
 func TestEventForAnAttemptThePaymentDoesNotHave(t *testing.T) {
 	everywhere(t, func(t *testing.T, f *fixture) {
 		p := f.create(domain.Deposit, "acc_1", 25000)

@@ -983,3 +983,38 @@ func TestGaugesShowTheBacklogAndABalancedLedger(t *testing.T) {
 		}
 	})
 }
+
+// A provider's answer is stored under the limits of the provider events,
+// counted the same way: in characters.
+func TestAProvidersAnswerIsCutByCharactersNotBytes(t *testing.T) {
+	const twoBytes = "é"
+	accepted := func(ref string) apptest.InitiateStep {
+		return apptest.InitiateStep{Answer: app.InitiateAnswer{Accepted: true, ProviderRef: ref}}
+	}
+	everywhere(t, func(t *testing.T, f *fixture) {
+		f.gateway.ScriptInitiate("alpha",
+			accepted(strings.Repeat(twoBytes, 128)),
+			accepted(strings.Repeat(twoBytes, 127)+"€uro"),
+			accepted("ref\x00-\xff"),
+			apptest.DeclinedFinal(strings.Repeat(twoBytes, 70)))
+
+		want := []struct{ ref, code string }{
+			{ref: strings.Repeat(twoBytes, 128)},
+			{ref: strings.Repeat(twoBytes, 127) + "€"},
+			{ref: "ref-?"},
+			{code: strings.Repeat(twoBytes, 64)},
+		}
+		for i, w := range want {
+			p := f.create(domain.Deposit, "acc_1", 100)
+			f.drain()
+			attempts := f.get(p.ID).Attempts
+			if len(attempts) != 1 {
+				t.Fatalf("payment %d has %d attempts, want 1", i+1, len(attempts))
+			}
+			if attempts[0].ProviderRef != w.ref || attempts[0].FailureCode != w.code {
+				t.Errorf("payment %d: stored reference %q and code %q, want %q and %q",
+					i+1, attempts[0].ProviderRef, attempts[0].FailureCode, w.ref, w.code)
+			}
+		}
+	})
+}

@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/just-Luka/payments-stack/payd/internal/domain"
 	"github.com/just-Luka/payments-stack/payd/internal/ledger"
@@ -504,10 +505,12 @@ const (
 // clean makes a string from outside safe to store: PostgreSQL takes
 // neither broken UTF-8 nor the character U+0000, and an answer that
 // cannot be stored would be asked for again and again.
+//
+// The limit counts characters, as the schema of the provider events does.
 func clean(s string, limit int) string {
 	s = strings.ReplaceAll(strings.ToValidUTF8(s, "?"), "\x00", "")
-	if len(s) > limit {
-		s = strings.ToValidUTF8(s[:limit], "")
+	if utf8.RuneCountInString(s) > limit {
+		s = string([]rune(s)[:limit])
 	}
 	return s
 }
@@ -605,13 +608,18 @@ func (s *Service) ApplyProviderEvent(ctx context.Context, e ProviderEvent) (Even
 	return out, nil
 }
 
+// characters is the length of s as the schema of the events counts it: in
+// characters, not in bytes. A text outside ASCII has more bytes than
+// characters, and the schema allows it.
+func characters(s string) int { return utf8.RuneCountInString(s) }
+
 // toDomainEvent checks a provider event and turns it into the state
 // machine's form. The consumer validates against the schema first; this is
 // the second line, so that nothing malformed reaches the database.
 func toDomainEvent(e *ProviderEvent) (event domain.Event, reason string) {
 	var ok bool
 	switch {
-	case len(e.EventID) < 3 || len(e.EventID) > 200 || strings.ContainsRune(e.EventID, 0):
+	case characters(e.EventID) < 3 || characters(e.EventID) > 200 || strings.ContainsRune(e.EventID, 0):
 		return event, "event_id must be 3 to 200 characters"
 	case !domain.ValidProvider(e.Provider):
 		return event, "provider is not a provider name"
@@ -619,7 +627,7 @@ func toDomainEvent(e *ProviderEvent) (event domain.Event, reason string) {
 		return event, "amount_minor must be at least 1"
 	case !domain.ValidCurrency(e.Currency):
 		return event, "currency must be three upper-case letters"
-	case len(e.ProviderRef) > 128 || len(e.FailureCode) > 64:
+	case characters(e.ProviderRef) > maxProviderRef || characters(e.FailureCode) > maxCode:
 		return event, "provider_ref or failure_code is too long"
 	case strings.ContainsRune(e.ProviderRef, 0) || strings.ContainsRune(e.FailureCode, 0):
 		return event, "a string contains the character U+0000"
