@@ -7,7 +7,7 @@ Severity: critical.
 Prometheus has not been able to scrape `payd` or `pspgw` for one minute. The process is gone, hangs, or cannot be reached.
 
 - Without **`payd`** no payment is accepted. Payments that are not final wait in the database, and provider events wait in Kafka. Nothing is lost, but deadlines keep running: a payment that passes its deadline while `payd` is away goes to `NEEDS_REVIEW` when it comes back.
-- Without **`pspgw`** no provider is called. `payd` reads that as "the provider did not take the request", tries again a few times and then gives the attempt up. Webhooks are refused at the door; providers send them again later.
+- Without **`pspgw`** no provider is called. `payd` reads a gateway it cannot reach as "the provider did not take the request": it tries four times in about three and a half seconds, gives that attempt up and goes on to the next provider of the route, which fails the same way. A payment whose route is used up is `FAILED` with `provider_unavailable`, and the hold of a withdrawal is released. So a gateway outage of more than a few seconds fails the payments that are started during it. No money moves, and the client can try again with a new `Idempotency-Key`. Attempts the providers had already accepted are not touched: they finish when the gateway is back. Webhooks are refused at the door; providers send them again later.
 
 ## How to check
 
@@ -35,9 +35,10 @@ docker inspect -f '{{.State.ExitCode}} {{.State.OOMKilled}}' "$(docker compose p
 
 1. Read the log before starting anything.
 2. Start the service again: `docker compose up -d payd` or `docker compose up -d pspgw`. Both are safe to start at any time. `payd` picks up every payment where it was left; a call to a provider that was cut off is repeated with the same attempt id, and the provider answers as before.
-3. Afterwards look at what the outage left behind: `payd_payments_needs_review`, and attempts without an outcome:
+3. Afterwards look at what the outage left behind: `payd_payments_needs_review`, the payments that failed while the gateway was away (the first query), and attempts without an outcome (the second):
 
 ```
+psql -c "SELECT date_trunc('minute', updated_at) AS minute, count(*) FROM payments.payment WHERE state = 'FAILED' AND failure_code = 'provider_unavailable' GROUP BY 1 ORDER BY 1 DESC LIMIT 10"
 psql -c "SELECT provider, state, count(*) FROM payments.attempt WHERE state IN ('INITIATING', 'UNKNOWN') GROUP BY provider, state"
 ```
 
