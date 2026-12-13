@@ -6,7 +6,7 @@ Severity: warning.
 
 For five minutes, more than a fifth of the `Initiate` calls to one provider ended without an answer the gateway could use. The two outcomes behind it are very different:
 
-- **`unavailable`**: the provider did not take the request (no connection, or it answered `503`). `payd` tries again a few times, then gives that attempt up and tries the next provider of the route. Safe.
+- **`unavailable`**: the provider did not take the request (no connection, or it answered `503` with its own error body). `payd` tries again a few times, then gives that attempt up and tries the next provider of the route. Safe.
 - **`unknown`**: the request may have reached the provider (a timeout, a broken answer). `payd` does **not** try another provider. It asks this provider for the status until it answers or the payment's deadline passes.
 
 ## How to check

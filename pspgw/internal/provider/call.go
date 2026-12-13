@@ -30,14 +30,15 @@ type Call struct {
 //
 //   - No connection was obtained (refused, no route, no name, or the time
 //     ran out while connecting): nothing was sent. ErrNotTaken.
-//   - The answer is 503: the provider says it did not process the request.
-//     ErrNotTaken.
 //   - Anything else that is not a complete answer (the time ran out after
 //     the request went out, the connection broke, the body was cut off):
 //     ErrUnknown.
 //
 // Every other answer is returned for the provider's package to read. What
-// it cannot read is unknown as well.
+// it cannot read is unknown as well. That includes a 503: only the
+// provider's package can tell the provider's own "I took nothing" from a
+// 503 that a proxy on the way made up after it had passed the request on.
+// See NotTaken.
 func Do(ctx context.Context, client *http.Client, call Call) (int, []byte, error) {
 	// Set once a connection is in hand. From then on the request may be
 	// on the wire.
@@ -67,9 +68,6 @@ func Do(ctx context.Context, client *http.Client, call Call) (int, []byte, error
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	if resp.StatusCode == http.StatusServiceUnavailable {
-		return 0, nil, fmt.Errorf("%w: it answered 503", ErrNotTaken)
-	}
 	answer, err := io.ReadAll(io.LimitReader(resp.Body, maxAnswerBytes+1))
 	if err != nil {
 		return 0, nil, fmt.Errorf("%w: read answer: %w", ErrUnknown, err)
@@ -84,6 +82,13 @@ func Do(ctx context.Context, client *http.Client, call Call) (int, []byte, error
 // got the request, so the outcome is unknown.
 func Unreadable(status int, reason string) error {
 	return fmt.Errorf("%w: answer with status %d: %s", ErrUnknown, status, reason)
+}
+
+// NotTaken wraps a 503 that carries the provider's own error body, which
+// by the provider's contract means it processed nothing. A 503 without
+// that body goes to Unreadable.
+func NotTaken(status int) error {
+	return fmt.Errorf("%w: it answered %d with its own \"unavailable\"", ErrNotTaken, status)
 }
 
 // IsNotTaken reports whether err says the provider did not take the request.

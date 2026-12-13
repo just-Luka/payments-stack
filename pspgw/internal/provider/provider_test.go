@@ -82,14 +82,17 @@ func TestDoClassifiesWhatHappened(t *testing.T) {
 		}
 	})
 
-	t.Run("503: not taken", func(t *testing.T) {
+	// Who sent a 503 is for the provider's package to find out: a proxy
+	// may answer 503 after it passed the request on.
+	t.Run("503: returned like any other answer", func(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte("upstream reset"))
 		}))
 		defer srv.Close()
-		_, _, err := get(context.Background(), srv.URL)
-		if !errors.Is(err, provider.ErrNotTaken) {
-			t.Errorf("Do() error = %v, want ErrNotTaken", err)
+		status, answer, err := get(context.Background(), srv.URL)
+		if err != nil || status != http.StatusServiceUnavailable || string(answer) != "upstream reset" {
+			t.Errorf("Do() = %d, %q, %v; want the 503 and its body", status, answer, err)
 		}
 	})
 

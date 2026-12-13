@@ -185,6 +185,8 @@ func TestAnswersThatAreNotUnderstood(t *testing.T) {
 	providertest.Answers(t, adapter, map[string]http.HandlerFunc{
 		"500":                        respond(500, `{"error":{"code":"internal"}}`),
 		"502 from something between": respond(502, `<html>Bad Gateway</html>`),
+		"503 from something between": respond(503, `upstream connect error or disconnect/reset before headers`),
+		"503 with another code":      respond(503, `{"error":{"code":"overloaded"}}`),
 		"504":                        respond(504, ``),
 		"429":                        respond(429, `{"error":{"code":"rate_limited"}}`),
 		"400":                        respond(400, `{"error":{"code":"invalid_request"}}`),

@@ -179,10 +179,24 @@ func (p *Provider) Initiate(ctx context.Context, req provider.InitiateRequest) (
 			return provider.InitiateResult{}, provider.Unreadable(status, "no error code in the body")
 		}
 		return declined(e.Error.Charge, e.Error.Code), nil
+	case http.StatusServiceUnavailable:
+		return provider.InitiateResult{}, unavailable(status, answer)
 	}
 	// Every other status, a 4xx included, is treated as unknown: a status
 	// query then gives the definite answer.
 	return provider.InitiateResult{}, provider.Unreadable(status, "unexpected status")
+}
+
+// unavailable reads a 503. Alpha's own says "service_unavailable" and
+// means that nothing was processed. A 503 from anything else on the way (a
+// load balancer, a proxy) may have been made up after the request was
+// passed on, so it says nothing about the outcome.
+func unavailable(status int, answer []byte) error {
+	var e errorBody
+	if err := json.Unmarshal(answer, &e); err != nil || e.Error == nil || e.Error.Code != "service_unavailable" {
+		return provider.Unreadable(status, "a 503 that is not alpha's own")
+	}
+	return provider.NotTaken(status)
 }
 
 func declined(ref, alphaCode string) provider.InitiateResult {
@@ -229,6 +243,8 @@ func (p *Provider) Status(ctx context.Context, attemptID string) (provider.Statu
 			return provider.StatusResult{}, provider.Unreadable(status, "a 404 that is not alpha's own")
 		}
 		return provider.StatusResult{Status: provider.NotFound}, nil
+	case http.StatusServiceUnavailable:
+		return provider.StatusResult{}, unavailable(status, answer)
 	}
 	return provider.StatusResult{}, provider.Unreadable(status, "unexpected status")
 }

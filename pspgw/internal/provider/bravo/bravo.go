@@ -167,6 +167,9 @@ func (p *Provider) Initiate(ctx context.Context, req provider.InitiateRequest) (
 	if err != nil {
 		return provider.InitiateResult{}, err
 	}
+	if status == http.StatusServiceUnavailable {
+		return provider.InitiateResult{}, unavailable(status, answer)
+	}
 	if status != http.StatusOK {
 		// A 4xx included: a status query then gives the definite answer.
 		return provider.InitiateResult{}, provider.Unreadable(status, "unexpected status")
@@ -189,6 +192,20 @@ func (p *Provider) Initiate(ctx context.Context, req provider.InitiateRequest) (
 	return provider.InitiateResult{}, provider.Unreadable(status, "unknown status word")
 }
 
+// unavailable reads a 503. Bravo's own says "UNAVAILABLE" and means that
+// nothing was processed. A 503 from anything else on the way (a load
+// balancer, a proxy) may have been made up after the request was passed
+// on, so it says nothing about the outcome.
+func unavailable(status int, answer []byte) error {
+	var e struct {
+		ErrorCode string `json:"errorCode"`
+	}
+	if err := json.Unmarshal(answer, &e); err != nil || e.ErrorCode != "UNAVAILABLE" {
+		return provider.Unreadable(status, "a 503 that is not bravo's own")
+	}
+	return provider.NotTaken(status)
+}
+
 // Status implements provider.Provider.
 func (p *Provider) Status(ctx context.Context, attemptID string) (provider.StatusResult, error) {
 	status, answer, err := provider.Do(ctx, p.client, provider.Call{
@@ -198,6 +215,9 @@ func (p *Provider) Status(ctx context.Context, attemptID string) (provider.Statu
 	})
 	if err != nil {
 		return provider.StatusResult{}, err
+	}
+	if status == http.StatusServiceUnavailable {
+		return provider.StatusResult{}, unavailable(status, answer)
 	}
 	if status != http.StatusOK {
 		return provider.StatusResult{}, provider.Unreadable(status, "unexpected status")
