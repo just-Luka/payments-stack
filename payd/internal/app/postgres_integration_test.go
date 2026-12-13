@@ -341,3 +341,64 @@ func TestAStoppedTransactionSaysUnavailable(t *testing.T) {
 		f.wantAttempts(p.ID, "alpha ACCEPTED")
 	})
 }
+
+func TestACancelledStatementSaysUnavailable(t *testing.T) {
+	onPostgres(t, func(t *testing.T, f *fixture, pool *pgxpool.Pool) {
+		p := f.create(domain.Deposit, "acc-1", 1000)
+
+		// Another session holds the payment's row, so the store's
+		// statement waits for it.
+		holder, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = holder.Rollback(ctx) }()
+		if _, err := holder.Exec(ctx, `SELECT 1 FROM payments.payment WHERE id = $1 FOR UPDATE`, p.ID); err != nil {
+			t.Fatal(err)
+		}
+
+		// The server cancels the statement that waits, as it does for a
+		// statement timeout or when an operator asks it to (SQLSTATE 57014).
+		done := make(chan struct{})
+		cancelled := make(chan int)
+		go func() {
+			n := 0
+			defer func() { cancelled <- n }()
+			for {
+				var hit bool
+				err := pool.QueryRow(ctx, `SELECT coalesce(bool_or(pg_cancel_backend(pid)), false) FROM pg_stat_activity
+				                           WHERE datname = current_database() AND wait_event_type = 'Lock'`).Scan(&hit)
+				if err == nil && hit {
+					n++
+				}
+				select {
+				case <-done:
+					return
+				case <-time.After(20 * time.Millisecond):
+				}
+			}
+		}()
+		err = f.env.store.InTx(ctx, func(tx app.Tx) error {
+			_, _, err := tx.LockPayment(ctx, p.ID)
+			return err
+		})
+		close(done)
+		if n := <-cancelled; n == 0 {
+			t.Fatal("no statement was cancelled: the test proved nothing")
+		}
+		if !errors.Is(err, app.ErrUnavailable) {
+			t.Fatalf("got %v, want unavailable", err)
+		}
+		if sqlState(err) != "57014" {
+			t.Fatalf("the error is not the cancelled statement's: %v", err)
+		}
+
+		// Nothing was written, and once the row is free the payment goes on.
+		if err := holder.Rollback(ctx); err != nil {
+			t.Fatal(err)
+		}
+		f.wantState(p.ID, domain.PaymentCreated)
+		f.drain()
+		f.wantAttempts(p.ID, "alpha ACCEPTED")
+	})
+}

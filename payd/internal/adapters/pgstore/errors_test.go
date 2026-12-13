@@ -34,6 +34,9 @@ func TestMapError(t *testing.T) {
 		{"too many connections", pg("53300"), true},
 		{"serialization failure", pg("40001"), true},
 		{"deadlock detected", pg("40P01"), true},
+		{"statement cancelled by the server", pg("57014"), true},
+		{"closed pool", errors.New("closed pool"), true},
+		{"closed pool, wrapped", fmt.Errorf("begin: %w", errors.New("closed pool")), true},
 		{"wrapped by the store", fmt.Errorf("lock payment: %w", pg("57P01")), true},
 		{"connection refused", &net.OpError{Op: "dial", Net: "tcp", Err: os.ErrDeadlineExceeded}, true},
 		{"no such host", &net.DNSError{Err: "no such host", Name: "db.invalid", IsNotFound: true}, true},
@@ -48,7 +51,6 @@ func TestMapError(t *testing.T) {
 		{"syntax error", pg("42601"), false},
 		{"undefined table", pg("42P01"), false},
 		{"numeric value out of range", pg("22003"), false},
-		{"query cancelled", pg("57014"), false},
 		{"no rows", pgx.ErrNoRows, false},
 		{"a plain error", errors.New("boom"), false},
 		// The caller left. Nothing is wrong with the database.
@@ -102,8 +104,27 @@ func TestEveryEntryPointSaysUnavailableWithoutADatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer pool.Close()
-	store := New(pool)
+	everyEntryPointSaysUnavailable(t, New(pool))
+}
 
+// A pool that was closed, as at the end of a shutdown: a request that
+// still arrives is told "unavailable", not handed an error nobody maps.
+// The pool reports this with an error of its own package, which the store
+// knows by its text; this test fails if the library changes that text.
+func TestEveryEntryPointSaysUnavailableOnAClosedPool(t *testing.T) {
+	pool, err := pgxpool.New(context.Background(), "postgres://test:test@127.0.0.1:1/payd?sslmode=disable&connect_timeout=2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool.Close()
+	if _, err := pool.Acquire(context.Background()); err == nil || err.Error() != closedPool {
+		t.Fatalf("a closed pool answers %v; the store expects %q", err, closedPool)
+	}
+	everyEntryPointSaysUnavailable(t, New(pool))
+}
+
+func everyEntryPointSaysUnavailable(t *testing.T, store *Store) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	const id = "00000000-0000-4000-8000-000000000001"

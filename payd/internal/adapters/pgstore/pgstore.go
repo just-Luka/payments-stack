@@ -87,13 +87,23 @@ func mapError(err error) error {
 		case strings.HasPrefix(pgErr.Code, "08"), // connection exception
 			pgErr.Code == "57P01", pgErr.Code == "57P02", pgErr.Code == "57P03", // shutting down, starting up
 			pgErr.Code == "53300",                        // too many connections
-			pgErr.Code == "40001", pgErr.Code == "40P01": // serialization failure, deadlock: safe to run again
+			pgErr.Code == "40001", pgErr.Code == "40P01", // serialization failure, deadlock: safe to run again
+			// The server gave up on the statement: its time limit ran
+			// out, or an operator cancelled it. The transaction is rolled
+			// back; running it again is right.
+			pgErr.Code == "57014":
 			return unavailable(err)
 		}
 		return err
 	}
 	if errors.Is(err, context.Canceled) {
 		return err // the caller left; nothing is wrong with the database
+	}
+	for inner := err; inner != nil; inner = errors.Unwrap(inner) {
+		if inner.Error() == closedPool {
+			// The pool was closed under a late request, during shutdown.
+			return unavailable(err)
+		}
 	}
 	var (
 		connectErr *pgconn.ConnectError
@@ -108,6 +118,12 @@ func mapError(err error) error {
 	}
 	return err
 }
+
+// closedPool is the text of the error the connection pool returns once it
+// was closed. The pool's own package is not a direct dependency of this
+// module, so the error is recognised by its text; a test closes a pool and
+// so keeps this in step with the library.
+const closedPool = "closed pool"
 
 func unavailable(err error) error { return fmt.Errorf("%w: %w", app.ErrUnavailable, err) }
 
