@@ -1,0 +1,246 @@
+# The whole stack on one machine: Kafka (KRaft, single node), PostgreSQL,
+# the two fake providers (pspsim), the provider gateway (pspgw), the payments
+# core (payd), Prometheus and Grafana.
+#
+#   docker compose up -d --wait     # builds the three images, returns when everything is healthy
+#   scripts/demo.sh                 # walks the failure cases and checks every result
+#   docker compose down -v          # stop and delete the volumes
+#
+# Every published port is bound to 127.0.0.1. Host ports, the demo tokens and
+# the demo timings can be changed in a file named .env; see .env.example. The
+# values used here are for a local demo only.
+name: payments-stack
+
+services:
+  kafka:
+    image: apache/kafka:4.4.0
+    ports:
+      - "127.0.0.1:${KAFKA_PORT:-9192}:9092"
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      # INTERNAL: other containers use kafka:29092. EXTERNAL: programs on the
+      # host use localhost:9192. One listener cannot serve both, because the
+      # broker tells a client which address to reconnect to.
+      KAFKA_LISTENERS: INTERNAL://:29092,EXTERNAL://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:29092,EXTERNAL://localhost:${KAFKA_PORT:-9192}
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      # A single broker: every internal topic must have replication factor 1.
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_SHARE_COORDINATOR_STATE_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_SHARE_COORDINATOR_STATE_TOPIC_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      # A topic exists only because someone declared it: a typo in a topic
+      # name must fail, not create a new topic.
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      KAFKA_HEAP_OPTS: -Xms256m -Xmx384m
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    mem_limit: 768m
+    healthcheck:
+      # The command line tool is a second Java process in this container.
+      # It gets a small heap of its own, not the broker's.
+      test: ["CMD-SHELL", "KAFKA_HEAP_OPTS=-Xmx64m /opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:29092 >/dev/null 2>&1"]
+      interval: 5s
+      timeout: 10s
+      retries: 20
+      start_period: 10s
+
+  # Runs once and exits. No service creates a topic, so the stack does.
+  # Three partitions make the keying visible: one payment always lands on the
+  # same partition, different payments spread out.
+  kafka-init:
+    image: apache/kafka:4.4.0
+    depends_on:
+      kafka:
+        condition: service_healthy
+    restart: "no"
+    environment:
+      KAFKA_HEAP_OPTS: -Xmx128m
+    mem_limit: 384m
+    entrypoint: ["/bin/bash", "-c"]
+    # "$$" is a "$" for the shell in the container, not for Compose.
+    command:
+      - |
+        set -e
+        for topic in psp.events.v1 psp.events.v1.dlt payments.events.v1; do
+          /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 \
+            --create --if-not-exists --topic "$$topic" --partitions 3 --replication-factor 1
+        done
+
+  postgres:
+    image: postgres:18.7-alpine
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5532}:5432"
+    environment:
+      POSTGRES_DB: payd
+      POSTGRES_USER: payd
+      POSTGRES_PASSWORD: ${PAYD_DB_PASSWORD:-payd}
+    volumes:
+      # PostgreSQL 18 images keep their data in /var/lib/postgresql/<major>/docker:
+      # mount the parent folder, not .../data.
+      - postgres-data:/var/lib/postgresql
+    mem_limit: 256m
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  # A test tool, not a product: two fake providers in one process.
+  pspsim:
+    build:
+      context: .
+      dockerfile: pspsim/Dockerfile
+    image: payments-stack-pspsim:dev
+    ports:
+      - "127.0.0.1:${PSPSIM_PORT:-8190}:8090"
+    environment:
+      PSPSIM_ALPHA_WEBHOOK_SECRET: ${ALPHA_WEBHOOK_SECRET:-demo-alpha-webhook-secret-not-a-secret}
+      PSPSIM_BRAVO_WEBHOOK_SECRET: ${BRAVO_WEBHOOK_SECRET:-demo-bravo-webhook-secret-not-a-secret}
+      # The provider's name is appended: .../webhooks/alpha, .../webhooks/bravo.
+      PSPSIM_WEBHOOK_URL: http://pspgw:8081/webhooks
+      # DEMO TIMING. How long the "hang" scenario holds its answer back. It
+      # must be longer than the gateway's time limit below, or nothing hangs.
+      # The simulator's own default is 30s.
+      PSPSIM_HANG_DURATION: ${PSPSIM_HANG_DURATION:-4s}
+    mem_limit: 64m
+    healthcheck:
+      # The image has no shell and no curl: the binary asks itself for /healthz.
+      test: ["CMD", "/pspsim", "-healthcheck"]
+      interval: 5s
+      timeout: 4s
+      retries: 12
+      start_period: 5s
+
+  pspgw:
+    build:
+      context: .
+      dockerfile: pspgw/Dockerfile
+    image: payments-stack-pspgw:dev
+    ports:
+      - "127.0.0.1:${PSPGW_HTTP_PORT:-8181}:8081"
+      - "127.0.0.1:${PSPGW_GRPC_PORT:-50151}:50051"
+    environment:
+      PSPGW_API_TOKENS: ${PSPGW_API_TOKEN:-demo-pspgw-token-not-a-secret}
+      PSPGW_ALPHA_WEBHOOK_SECRET: ${ALPHA_WEBHOOK_SECRET:-demo-alpha-webhook-secret-not-a-secret}
+      PSPGW_BRAVO_WEBHOOK_SECRET: ${BRAVO_WEBHOOK_SECRET:-demo-bravo-webhook-secret-not-a-secret}
+      PSPGW_ALPHA_URL: http://pspsim:8090/alpha
+      PSPGW_BRAVO_URL: http://pspsim:8090/bravo
+      PSPGW_KAFKA_BROKERS: kafka:29092
+      # DEMO TIMING. The time limit of one call to a provider. Short, so the
+      # "hang" scenario shows after two seconds. The gateway's own default,
+      # and a sensible value against a real provider, is 5s.
+      PSPGW_PROVIDER_TIMEOUT: ${PSPGW_PROVIDER_TIMEOUT:-2s}
+    depends_on:
+      # The gateway is ready only when its topic exists, and it never creates it.
+      kafka-init:
+        condition: service_completed_successfully
+      pspsim:
+        condition: service_healthy
+    mem_limit: 128m
+    # Longer than PSPGW_SHUTDOWN_TIMEOUT (15s): calls in flight may finish.
+    stop_grace_period: 20s
+    healthcheck:
+      # Liveness only. Whether Kafka and the topic are there is what /readyz
+      # answers, and the demo script waits for it.
+      test: ["CMD", "/pspgw", "-healthcheck"]
+      interval: 5s
+      timeout: 4s
+      retries: 12
+      start_period: 5s
+
+  payd:
+    build:
+      context: .
+      dockerfile: payd/Dockerfile
+    image: payments-stack-payd:dev
+    ports:
+      - "127.0.0.1:${PAYD_PORT:-8180}:8080"
+    environment:
+      PAYD_API_TOKENS: ${PAYD_API_TOKEN:-demo-payd-token-not-a-secret}
+      # The password is part of a URL here: keep it to letters and digits, or
+      # percent-encode it.
+      PAYD_DATABASE_URL: postgres://payd:${PAYD_DB_PASSWORD:-payd}@postgres:5432/payd?sslmode=disable
+      PAYD_KAFKA_BROKERS: kafka:29092
+      PAYD_GATEWAY_ADDR: pspgw:50051
+      PAYD_GATEWAY_TOKEN: ${PSPGW_API_TOKEN:-demo-pspgw-token-not-a-secret}
+      # DEMO TIMING. How long an accepted attempt may stay without news before
+      # the provider is asked for its status. The service's default is 30s.
+      PAYD_STATUS_AFTER: ${PAYD_STATUS_AFTER:-3s}
+      # DEMO TIMING. A payment that is not final this long after its creation
+      # goes to NEEDS_REVIEW. The service's default is 15m; with it the
+      # "stuck" scenario of the demo would take a quarter of an hour.
+      PAYD_PAYMENT_DEADLINE: ${PAYD_PAYMENT_DEADLINE:-30s}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      # The topics payd reads and writes must exist before it starts.
+      kafka-init:
+        condition: service_completed_successfully
+      pspgw:
+        condition: service_healthy
+    mem_limit: 128m
+    # Longer than PAYD_SHUTDOWN_TIMEOUT (25s): a provider call in flight may
+    # finish and its answer be stored.
+    stop_grace_period: 30s
+    healthcheck:
+      # Liveness only. /readyz says whether PostgreSQL, Kafka and the gateway
+      # answer, and the demo script waits for it.
+      test: ["CMD", "/payd", "-healthcheck"]
+      interval: 5s
+      timeout: 4s
+      retries: 12
+      start_period: 5s
+
+  prometheus:
+    image: prom/prometheus:v3.17.0
+    ports:
+      - "127.0.0.1:${PROMETHEUS_PORT:-9190}:9090"
+    volumes:
+      - ./deploy/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./deploy/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheus-data:/prometheus
+    mem_limit: 256m
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:9090/-/ready"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  grafana:
+    image: grafana/grafana:13.4.0
+    ports:
+      - "127.0.0.1:${GRAFANA_PORT:-3100}:3000"
+    environment:
+      # Anyone who reaches the port may look at the dashboard. The port is
+      # bound to this machine only, and the login is a demo value.
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+    volumes:
+      - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    mem_limit: 512m
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:3000/api/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+volumes:
+  kafka-data:
+  postgres-data:
+  prometheus-data:
+  grafana-data:
