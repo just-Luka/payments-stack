@@ -1,0 +1,14 @@
+{
+  "event_id": "bravo:8841207",
+  "schema_version": 1,
+  "provider": "bravo",
+  "attempt_id": "7f1d2a90-0c55-4e0b-b6a8-9c1e4d2f6b02",
+  "payment_id": "c4b9a2d3-1f7e-4c08-9a6d-5e2b8f0a1d22",
+  "provider_ref": "TX-8841207",
+  "status": "FAILED",
+  "failure_code": "insufficient_funds",
+  "amount_minor": 120000,
+  "currency": "USD",
+  "occurred_at": "2026-12-02T10:40:00Z",
+  "received_at": "2026-12-02T10:40:00.095Z"
+}

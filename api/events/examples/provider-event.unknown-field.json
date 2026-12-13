@@ -1,0 +1,14 @@
+{
+  "event_id": "alpha:evt_19bd44e0",
+  "schema_version": 1,
+  "provider": "alpha",
+  "attempt_id": "a2c4e6f8-1b3d-4f5a-8c7e-9d0b1a2c3e03",
+  "payment_id": "d5e7f9a1-2c4b-4d6e-8f0a-1b3c5d7e9f33",
+  "provider_ref": "ch_000124",
+  "status": "PENDING",
+  "amount_minor": 5000,
+  "currency": "EUR",
+  "occurred_at": "2026-12-03T14:05:30Z",
+  "received_at": "2026-12-03T14:05:30.210Z",
+  "added_in_a_later_version": { "consumers": "must ignore this" }
+}

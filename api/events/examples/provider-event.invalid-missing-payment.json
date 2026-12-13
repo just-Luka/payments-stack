@@ -1,0 +1,11 @@
+{
+  "event_id": "alpha:evt_5d2c8b1a",
+  "schema_version": 1,
+  "provider": "alpha",
+  "attempt_id": "b3d5f7a9-2c4e-4a6b-9d8f-0e1c2b3d4f04",
+  "status": "SUCCEEDED",
+  "amount_minor": 5000,
+  "currency": "EUR",
+  "occurred_at": "2026-12-03T16:00:00Z",
+  "received_at": "2026-12-03T16:00:00.050Z"
+}

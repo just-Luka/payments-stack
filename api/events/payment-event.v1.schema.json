@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/just-Luka/payments-stack/api/events/payment-event.v1.schema.json",
+  "title": "payment event, version 1",
+  "description": "Published by payd to the topic payments.events.v1 through its outbox, once per state change of a payment. Key: payment_id. Consumers must ignore unknown fields and deduplicate on event_id.",
+  "type": "object",
+  "required": ["event_id", "schema_version", "type", "sequence", "payment_id", "account_id", "direction", "amount_minor", "currency", "state", "occurred_at"],
+  "properties": {
+    "event_id": { "type": "string", "format": "uuid" },
+    "schema_version": { "const": 1 },
+    "type": { "enum": ["payment.created", "payment.processing", "payment.completed", "payment.failed", "payment.needs_review"] },
+    "sequence": { "type": "integer", "minimum": 1, "description": "Rises by one per payment, starting at 1." },
+    "payment_id": { "type": "string", "format": "uuid" },
+    "account_id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$" },
+    "direction": { "enum": ["DEPOSIT", "WITHDRAWAL"] },
+    "amount_minor": { "type": "integer", "minimum": 1 },
+    "currency": { "type": "string", "pattern": "^[A-Z]{3}$" },
+    "state": { "enum": ["CREATED", "PROCESSING", "COMPLETED", "FAILED", "NEEDS_REVIEW"] },
+    "provider": { "type": "string", "description": "The provider of the attempt that decided the outcome. Absent while none was chosen." },
+    "failure_code": { "type": "string", "description": "Set when the payment failed." },
+    "occurred_at": { "type": "string", "format": "date-time" }
+  }
+}

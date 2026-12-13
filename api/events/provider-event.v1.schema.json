@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/just-Luka/payments-stack/api/events/provider-event.v1.schema.json",
+  "title": "provider event, version 1",
+  "description": "Published by pspgw to the topic psp.events.v1 for every verified provider webhook. Key: payment_id. Consumers must ignore unknown fields and deduplicate on event_id. No string contains the character U+0000.",
+  "type": "object",
+  "required": ["event_id", "schema_version", "provider", "attempt_id", "payment_id", "status", "amount_minor", "currency", "occurred_at", "received_at"],
+  "properties": {
+    "event_id": { "type": "string", "minLength": 3, "maxLength": 200, "description": "The provider's name, a colon, and the provider's own event id. A redelivery has the same id." },
+    "schema_version": { "const": 1 },
+    "provider": { "type": "string", "pattern": "^[a-z][a-z0-9_-]{0,31}$" },
+    "attempt_id": { "type": "string", "format": "uuid" },
+    "payment_id": { "type": "string", "format": "uuid" },
+    "provider_ref": { "type": "string", "maxLength": 128 },
+    "status": { "enum": ["PENDING", "SUCCEEDED", "FAILED"] },
+    "failure_code": { "type": "string", "maxLength": 64, "description": "Set when status is FAILED." },
+    "amount_minor": { "type": "integer", "minimum": 1, "description": "Amount in minor units, written as a JSON integer without fraction or exponent." },
+    "currency": { "type": "string", "pattern": "^[A-Z]{3}$" },
+    "occurred_at": { "type": "string", "format": "date-time", "description": "When the provider says it happened. RFC 3339 in UTC." },
+    "received_at": { "type": "string", "format": "date-time", "description": "When the gateway received the webhook. RFC 3339 in UTC." }
+  }
+}

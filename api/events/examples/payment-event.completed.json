@@ -1,0 +1,14 @@
+{
+  "event_id": "e6f8a0b2-3d5c-4e7f-9a1b-2c4d6e8f0a44",
+  "schema_version": 1,
+  "type": "payment.completed",
+  "sequence": 3,
+  "payment_id": "0e1b7c1c-6a3e-4b56-8f4e-2f5a0f3b7c11",
+  "account_id": "acc_1001",
+  "direction": "DEPOSIT",
+  "amount_minor": 25000,
+  "currency": "EUR",
+  "state": "COMPLETED",
+  "provider": "alpha",
+  "occurred_at": "2026-12-01T09:15:02.400Z"
+}
