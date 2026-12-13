@@ -1,0 +1,25 @@
+version: "2"
+run:
+  build-tags:
+    - integration
+linters:
+  default: standard # errcheck, govet, ineffassign, staticcheck, unused
+  enable:
+    - bodyclose
+    - errorlint
+    - gocritic
+    - misspell
+    - nolintlint
+    - revive
+    - sloglint
+  exclusions:
+    generated: strict
+    paths:
+      - gen
+formatters:
+  enable:
+    - gofmt
+    - goimports
+  exclusions:
+    paths:
+      - gen
