@@ -1,0 +1,103 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  go:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Formatting
+        run: |
+          unformatted=$(gofmt -l payd pspgw pspsim internal)
+          if [ -n "$unformatted" ]; then
+            echo "Not formatted with gofmt:"
+            echo "$unformatted"
+            exit 1
+          fi
+      - run: make build
+      # With and without the build tag of the integration tests.
+      - run: make vet
+      - name: Unit and property tests with the race detector
+        run: make test
+      - run: make staticcheck
+      - uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.16.0
+      - name: Lint the gRPC definition
+        run: go run github.com/bufbuild/buf/cmd/buf@v1.76.0 lint
+      - name: Generated code is up to date
+        run: |
+          make generate
+          git diff --exit-code -- gen
+
+  # The tests start Kafka and PostgreSQL themselves, on the runner's Docker.
+  integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Integration tests
+        run: make test-integration
+
+  # Files no compiler reads: Compose, alert rules, Kubernetes, this workflow.
+  manifests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Compose file
+        run: make compose-validate
+      - name: Prometheus configuration, alert rules and their tests
+        run: make alerts-validate
+      - name: Kubernetes manifests
+        run: make k8s-validate
+      - name: Workflow files
+        run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+
+  # The whole stack from compose.yaml, then the demo script as the test.
+  end-to-end:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build the images and start the stack
+        run: docker compose up -d --build --wait
+      - name: Demo script
+        run: scripts/demo.sh
+      - name: Collect the logs
+        if: failure()
+        run: |
+          mkdir -p e2e-logs
+          docker compose ps -a > e2e-logs/ps.txt 2>&1
+          docker compose logs --no-color --timestamps > e2e-logs/compose.log 2>&1
+      - name: Upload the logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: end-to-end-logs
+          path: e2e-logs/
+          retention-days: 7
+      - name: Stop the stack
+        if: always()
+        run: docker compose down -v
