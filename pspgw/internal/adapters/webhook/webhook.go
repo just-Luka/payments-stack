@@ -125,11 +125,13 @@ func (a *API) receive(w http.ResponseWriter, r *http.Request) {
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodyBytes))
 	if err != nil {
 		// The signature covers the whole body, so a body that cannot be
-		// read to its end cannot be verified either.
-		a.cfg.Metrics.Webhook(name, metrics.WebhookInvalid)
+		// read to its end cannot be verified either. It is counted with
+		// the bad signatures and logged as quietly: anyone can send
+		// these, in any number.
+		a.cfg.Metrics.Webhook(name, metrics.WebhookBadSignature)
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
-			log.WarnContext(r.Context(), "webhook refused: the body is too long")
+			log.DebugContext(r.Context(), "webhook refused: the body is too long")
 			answer(w, http.StatusRequestEntityTooLarge, "body_too_large")
 			return
 		}

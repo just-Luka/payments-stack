@@ -520,8 +520,13 @@ func TestBodyCap(t *testing.T) {
 	if rec.Code != http.StatusRequestEntityTooLarge {
 		t.Errorf("a body over the cap answered %d, want 413", rec.Code)
 	}
-	if got := f.metrics.get(); got["alpha invalid"] != 1 || got["alpha published"] != 1 {
+	// Not verified, so counted with the bad signatures: "invalid" is for
+	// what the provider signed.
+	if got := f.metrics.get(); len(got) != 2 || got["alpha bad_signature"] != 1 || got["alpha published"] != 1 {
 		t.Errorf("counted %v", got)
+	}
+	if logs := f.logs.String(); strings.Contains(logs, "WARN") || strings.Contains(logs, "ERROR") {
+		t.Errorf("a sender without a valid signature wrote to the log above debug:\n%s", logs)
 	}
 	if n := len(f.publisher.all()); n != 1 {
 		t.Errorf("published %d records, want 1", n)

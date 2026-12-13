@@ -247,7 +247,7 @@ Decline codes are `insufficient_funds`, `declined`, `invalid_instrument`, `unsup
 
 The timestamp tolerance holds in both directions. A body over 64 KiB is `413`. A signed body that cannot be read as an event is `400`. An unknown provider in the path is `404`. The wait for Kafka is bounded by `PSPGW_PUBLISH_TIMEOUT` (default 5 s) and is not cancelled when the sender hangs up. A webhook that was answered `503` may still reach the topic later; the provider's redelivery is then a copy with the same `event_id`. So `503` means "not known to be published", not "not published".
 
-Metrics: `pspgw_webhooks_total{provider,result}` with `result` in `published`, `bad_signature`, `invalid`, `publish_failed` (a count of `503` answers); `pspgw_provider_requests_total{provider,call,outcome}` with `call` in `initiate`, `status` and `outcome` in `accepted`, `declined`, `not_found`, `pending`, `succeeded`, `failed`, `unavailable`, `unknown`; `pspgw_provider_request_duration_seconds{provider,call}`.
+Metrics: `pspgw_webhooks_total{provider,result}` with `result` in `published`, `bad_signature` (which includes a body too long or cut off, as it cannot be verified), `invalid` (signed by the provider and still not understood), `publish_failed` (a count of `503` answers); `pspgw_provider_requests_total{provider,call,outcome}` with `call` in `initiate`, `status` and `outcome` in `accepted`, `declined`, `not_found`, `pending`, `succeeded`, `failed`, `unavailable`, `unknown`; `pspgw_provider_request_duration_seconds{provider,call}`.
 
 ```
 pspgw/
