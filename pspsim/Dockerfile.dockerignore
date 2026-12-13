@@ -1,0 +1,10 @@
+# Read by BuildKit for pspsim/Dockerfile. Paths are relative to the build
+# context, which is the repository root. Everything is left out except
+# what the Dockerfile copies.
+*
+!go.mod
+!go.sum
+!pspsim
+**/*_test.go
+**/Dockerfile*
+**/*.md
