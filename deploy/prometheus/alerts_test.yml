@@ -1,0 +1,235 @@
+# Tests of alerts.yml: for made-up series, which alerts fire and which stay
+# quiet. Run with promtool from the Prometheus image:
+#
+#   make alerts-validate
+rule_files:
+  - alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  # A healthy stack with a little traffic: nothing fires.
+  - interval: 1m
+    input_series:
+      - series: 'up{job="payd"}'
+        values: '1x20'
+      - series: 'up{job="pspgw"}'
+        values: '1x20'
+      - series: 'payd_ledger_imbalance_minor{currency="EUR"}'
+        values: '0x20'
+      - series: 'payd_payments_needs_review'
+        values: '0x20'
+      - series: 'payd_outbox_oldest_age_seconds'
+        values: '0 2 0 1 0 3 0 0 1 0 0 2 0 0 1 0 0 0 2 0 0'
+      - series: 'payd_consume_failures_total'
+        values: '0x20'
+      - series: 'payd_provider_events_total{result="invalid"}'
+        values: '0x20'
+      - series: 'pspgw_webhooks_total{provider="alpha", result="bad_signature"}'
+        values: '0x20'
+      - series: 'pspgw_provider_requests_total{provider="alpha", call="initiate", outcome="accepted"}'
+        values: '0+10x20'
+      # One call in a hundred with an unknown outcome is not an alert.
+      - series: 'pspgw_provider_requests_total{provider="alpha", call="initiate", outcome="unknown"}'
+        values: '0 0 0 0 0 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: ServiceDown
+      - eval_time: 20m
+        alertname: LedgerImbalance
+      - eval_time: 20m
+        alertname: PaymentsNeedReview
+      - eval_time: 20m
+        alertname: OutboxStalled
+      - eval_time: 20m
+        alertname: ConsumerRetrying
+      - eval_time: 20m
+        alertname: ProviderFailing
+      - eval_time: 20m
+        alertname: WebhookSignatureFailures
+      - eval_time: 20m
+        alertname: ProviderEventsDeadLettered
+
+  - interval: 1m
+    input_series:
+      - series: 'up{job="payd", instance="payd:8080"}'
+        values: '1 1 0 0 0 0'
+      - series: 'up{job="pspgw", instance="pspgw:8081"}'
+        values: '1x5'
+    alert_rule_test:
+      # Down for less than a minute: not yet.
+      - eval_time: 2m
+        alertname: ServiceDown
+      - eval_time: 4m
+        alertname: ServiceDown
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: payd
+              instance: payd:8080
+            exp_annotations:
+              summary: "payd cannot be scraped"
+              description: "Prometheus has not reached payd for one minute. Without payd no payment is accepted or moved on; without pspgw no provider is called and webhooks are refused, so providers send them again later."
+              runbook: docs/runbooks/service-down.md
+
+  # One minor unit too many is enough, and there is no waiting time.
+  - interval: 1m
+    input_series:
+      - series: 'payd_ledger_imbalance_minor{currency="EUR", job="payd"}'
+        values: '0 0 1 1'
+      - series: 'payd_ledger_imbalance_minor{currency="USD", job="payd"}'
+        values: '0 0 0 0'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: LedgerImbalance
+      - eval_time: 2m
+        alertname: LedgerImbalance
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              currency: EUR
+              job: payd
+            exp_annotations:
+              summary: "the ledger does not sum to zero in EUR"
+              description: "All ledger balances in EUR add up to 1 minor units instead of 0. Stop and find out why before anything else is changed."
+              runbook: docs/runbooks/ledger-imbalance.md
+
+  - interval: 1m
+    input_series:
+      - series: 'payd_payments_needs_review{job="payd"}'
+        values: '0 0 2 2'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: PaymentsNeedReview
+      - eval_time: 2m
+        alertname: PaymentsNeedReview
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: payd
+            exp_annotations:
+              summary: "2 payment(s) wait for a person"
+              description: "2 payment(s) are in NEEDS_REVIEW. Funds of a withdrawal among them stay held until someone decides. scripts/demo.sh leaves two such payments behind on purpose."
+              runbook: docs/runbooks/payments-need-review.md
+
+  # The oldest row keeps getting older: the relay publishes nothing.
+  - interval: 1m
+    input_series:
+      - series: 'payd_outbox_oldest_age_seconds{job="payd"}'
+        values: '0 30 90 150 210 270'
+    alert_rule_test:
+      # Above the limit, but not for two minutes yet.
+      - eval_time: 3m
+        alertname: OutboxStalled
+      - eval_time: 5m
+        alertname: OutboxStalled
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: payd
+            exp_annotations:
+              summary: "payd's outbox is not draining"
+              description: "The oldest unpublished payment event is 270 seconds old. Payments still move; payments.events.v1 is behind, and whoever reads it sees old states."
+              runbook: docs/runbooks/outbox-stalled.md
+
+  - interval: 1m
+    input_series:
+      - series: 'payd_consume_failures_total{job="payd"}'
+        values: '0 0 3 6 9 12 15'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: ConsumerRetrying
+      - eval_time: 5m
+        alertname: ConsumerRetrying
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: payd
+            exp_annotations:
+              summary: "payd keeps failing on a provider event"
+              description: "payd could not process a readable record from psp.events.v1 and is trying again. Provider events are not applied meanwhile; payments finish late, through status queries only, or go to NEEDS_REVIEW at their deadline."
+              runbook: docs/runbooks/consumer-retrying.md
+
+  # alpha: half of the calls end as unavailable or unknown. bravo: all fine.
+  - interval: 1m
+    input_series:
+      - series: 'pspgw_provider_requests_total{provider="alpha", call="initiate", outcome="accepted"}'
+        values: '0+10x15'
+      - series: 'pspgw_provider_requests_total{provider="alpha", call="initiate", outcome="unavailable"}'
+        values: '0+6x15'
+      - series: 'pspgw_provider_requests_total{provider="alpha", call="initiate", outcome="unknown"}'
+        values: '0+4x15'
+      - series: 'pspgw_provider_requests_total{provider="bravo", call="initiate", outcome="accepted"}'
+        values: '0+10x15'
+      # Status calls do not count: "unknown" there is another matter.
+      - series: 'pspgw_provider_requests_total{provider="bravo", call="status", outcome="unknown"}'
+        values: '0+10x15'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: ProviderFailing
+      - eval_time: 12m
+        alertname: ProviderFailing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              provider: alpha
+            exp_annotations:
+              summary: "provider alpha does not answer its calls"
+              description: "50% of the Initiate calls to alpha in the last 5 minutes ended as unavailable or unknown. payd falls back to the next provider of a route where it is safe; payments with an unknown outcome wait for a status answer."
+              runbook: docs/runbooks/provider-failing.md
+
+  # Two calls, both failed, on a quiet day: too few to say anything.
+  - interval: 1m
+    input_series:
+      - series: 'pspgw_provider_requests_total{provider="alpha", call="initiate", outcome="accepted"}'
+        values: '0x15'
+      - series: 'pspgw_provider_requests_total{provider="alpha", call="initiate", outcome="unknown"}'
+        values: '0 0 1 2 2 2 2 2 2 2 2 2 2 2 2 2'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: ProviderFailing
+      - eval_time: 12m
+        alertname: ProviderFailing
+
+  - interval: 1m
+    input_series:
+      - series: 'pspgw_webhooks_total{provider="bravo", result="bad_signature", job="pspgw"}'
+        values: '0 0 2 2 2'
+      - series: 'pspgw_webhooks_total{provider="alpha", result="bad_signature", job="pspgw"}'
+        values: '0x4'
+      - series: 'pspgw_webhooks_total{provider="alpha", result="published", job="pspgw"}'
+        values: '0+5x4'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: WebhookSignatureFailures
+      - eval_time: 3m
+        alertname: WebhookSignatureFailures
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              provider: bravo
+            exp_annotations:
+              summary: "webhooks of bravo fail the signature check"
+              description: "pspgw refused 2 webhook(s) under the name of bravo in the last 10 minutes. Their events did not reach payd. Payments are then finished by status queries, later."
+              runbook: docs/runbooks/webhook-signature-failures.md
+
+  - interval: 1m
+    input_series:
+      - series: 'payd_provider_events_total{result="invalid", job="payd"}'
+        values: '0 0 1 1 1'
+      - series: 'payd_provider_events_total{result="duplicate", job="payd"}'
+        values: '0+3x4'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: ProviderEventsDeadLettered
+      - eval_time: 3m
+        alertname: ProviderEventsDeadLettered
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              result: invalid
+              job: payd
+            exp_annotations:
+              summary: "payd sent provider events to the dead-letter topic"
+              description: "1 record(s) from psp.events.v1 went to psp.events.v1.dlt in the last 10 minutes. Read the dlt-reason header of each."
+              runbook: docs/runbooks/provider-events-dead-lettered.md

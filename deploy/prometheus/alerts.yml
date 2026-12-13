@@ -1,0 +1,114 @@
+# No Alertmanager is wired in: the rules are evaluated and shown on the
+# Prometheus "Alerts" page. Each rule names something a person must look at,
+# and each has a page in docs/runbooks/ under the name in its "runbook" line.
+#
+# severity: page      someone looks now, at any hour
+#           critical  someone looks now, in working hours
+#           warning   someone looks today
+#
+# The expressions are tested in alerts_test.yml (promtool test rules).
+groups:
+  - name: payments-stack
+    rules:
+      - alert: ServiceDown
+        expr: up{job=~"payd|pspgw"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.job }} cannot be scraped"
+          description: "Prometheus has not reached {{ $labels.job }} for one minute. Without payd no payment is accepted or moved on; without pspgw no provider is called and webhooks are refused, so providers send them again later."
+          runbook: docs/runbooks/service-down.md
+
+      # The books must sum to zero in every currency. Anything else means
+      # money was created or lost in the ledger, or the check itself is broken.
+      - alert: LedgerImbalance
+        expr: payd_ledger_imbalance_minor != 0
+        labels:
+          severity: page
+        annotations:
+          summary: "the ledger does not sum to zero in {{ $labels.currency }}"
+          description: "All ledger balances in {{ $labels.currency }} add up to {{ $value | printf \"%.0f\" }} minor units instead of 0. Stop and find out why before anything else is changed."
+          runbook: docs/runbooks/ledger-imbalance.md
+
+      # A payment in NEEDS_REVIEW is final for the system and open for a
+      # person: the provider said something the system must not act on alone,
+      # or said nothing until the deadline.
+      - alert: PaymentsNeedReview
+        expr: payd_payments_needs_review > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value | printf \"%.0f\" }} payment(s) wait for a person"
+          description: "{{ $value | printf \"%.0f\" }} payment(s) are in NEEDS_REVIEW. Funds of a withdrawal among them stay held until someone decides. scripts/demo.sh leaves two such payments behind on purpose."
+          runbook: docs/runbooks/payments-need-review.md
+
+      # The age is that of the oldest row not yet published. Rows are written
+      # with the state change, so a growing age means the relay cannot reach
+      # Kafka or does not run. While the database is down the gauge keeps its
+      # last value.
+      - alert: OutboxStalled
+        expr: payd_outbox_oldest_age_seconds > 60
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "payd's outbox is not draining"
+          description: "The oldest unpublished payment event is {{ $value | printf \"%.0f\" }} seconds old. Payments still move; payments.events.v1 is behind, and whoever reads it sees old states."
+          runbook: docs/runbooks/outbox-stalled.md
+
+      # payd never gives up on a record that fails for a reason outside the
+      # record (PostgreSQL unreachable): it retries, and nothing behind that
+      # record on the partition is processed meanwhile.
+      - alert: ConsumerRetrying
+        expr: increase(payd_consume_failures_total[5m]) > 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "payd keeps failing on a provider event"
+          description: "payd could not process a readable record from psp.events.v1 and is trying again. Provider events are not applied meanwhile; payments finish late, through status queries only, or go to NEEDS_REVIEW at their deadline."
+          runbook: docs/runbooks/consumer-retrying.md
+
+      # "unavailable": the provider did not take the request. "unknown": it
+      # may have. Both are normal now and then; a fifth of all calls is not.
+      # The second half keeps a single failed call on a quiet day from firing.
+      - alert: ProviderFailing
+        expr: |
+          (
+              sum by (provider) (rate(pspgw_provider_requests_total{call="initiate", outcome=~"unavailable|unknown"}[5m]))
+            /
+              sum by (provider) (rate(pspgw_provider_requests_total{call="initiate"}[5m]))
+          ) > 0.2
+          and
+            sum by (provider) (increase(pspgw_provider_requests_total{call="initiate"}[5m])) >= 20
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "provider {{ $labels.provider }} does not answer its calls"
+          description: "{{ $value | humanizePercentage }} of the Initiate calls to {{ $labels.provider }} in the last 5 minutes ended as unavailable or unknown. payd falls back to the next provider of a route where it is safe; payments with an unknown outcome wait for a status answer."
+          runbook: docs/runbooks/provider-failing.md
+
+      # A webhook with a wrong, missing or stale signature is answered 401
+      # and nothing is published. One is enough to look: either a secret is
+      # wrong on one side, a clock is off, or someone else is calling.
+      - alert: WebhookSignatureFailures
+        expr: sum by (provider) (increase(pspgw_webhooks_total{result="bad_signature"}[10m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "webhooks of {{ $labels.provider }} fail the signature check"
+          description: "pspgw refused {{ $value | printf \"%.0f\" }} webhook(s) under the name of {{ $labels.provider }} in the last 10 minutes. Their events did not reach payd. Payments are then finished by status queries, later."
+          runbook: docs/runbooks/webhook-signature-failures.md
+
+      # A record payd can never process goes to psp.events.v1.dlt as it was.
+      # That is a provider's word about a payment, set aside unread.
+      - alert: ProviderEventsDeadLettered
+        expr: increase(payd_provider_events_total{result="invalid"}[10m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "payd sent provider events to the dead-letter topic"
+          description: "{{ $value | printf \"%.0f\" }} record(s) from psp.events.v1 went to psp.events.v1.dlt in the last 10 minutes. Read the dlt-reason header of each."
+          runbook: docs/runbooks/provider-events-dead-lettered.md
