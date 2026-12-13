@@ -63,7 +63,7 @@ OK: all 17 checks were as expected.
 A few of these lines, read slowly:
 
 - **6**: the provider did not answer in time. The attempt became `UNKNOWN`, no second provider was started, and the core asked the first provider for the status until it had an answer.
-- **5**: the provider refused the connection, so it certainly did not take the payment. Only then is the next provider of the route tried.
+- **5**: the provider answered `503` with its own error body, which by its contract means it took nothing. Only then is the next provider of the route tried.
 - **9**: a "failed" that arrives after a "succeeded" is recorded as a contradiction and changes nothing.
 - **10** and **12** end in `NEEDS_REVIEW` on purpose: the provider confirmed another amount, or never finished a payout. The 70.00 that stays held from line 2 on is the payout of case 12, which is started early because it waits for the payment deadline. A person has to decide these; the system does not guess.
 
