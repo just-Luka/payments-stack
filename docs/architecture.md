@@ -171,34 +171,59 @@ Dependencies point inwards: `adapters, worker → app → domain`. SQL is writte
 
 ## `pspgw`: the provider gateway
 
-gRPC, port `50051`: `provider.v1.GatewayService` (`api/proto/provider/v1/gateway.proto`) with `Initiate` and `GetStatus`, plus `grpc.health.v1.Health`. A bearer token is required (`PSPGW_API_TOKENS`); `Health/Check` is open.
+gRPC, port `50051`: `provider.v1.GatewayService` (`api/proto/provider/v1/gateway.proto`) with `Initiate` and `GetStatus`, plus `grpc.health.v1.Health`. A bearer token is required (`PSPGW_API_TOKENS`); `Health/Check` is open. There is no reflection.
 
-HTTP, port `8081`: `POST /webhooks/{provider}`, `/healthz`, `/readyz`, `/metrics`.
+Request fields are checked in the order of the proto file and the first fault is returned as `INVALID_ARGUMENT` with a `BadRequest` detail. UUIDs are accepted in either case and used in lower case. A provider name of the wrong form is `INVALID_ARGUMENT`; a well-formed name the gateway does not know is `NOT_FOUND`.
+
+HTTP, port `8081`: `POST /webhooks/{provider}`, `/healthz`, `/readyz`, `/metrics`. Readiness checks Kafka only: the topic must exist, and the gateway never creates it. A provider that is down does not make the gateway unready.
 
 A provider is one Go package behind one interface (`Initiate`, `Status`, `ParseWebhook`). Each package turns the gateway's request into the provider's own shape and the provider's answers, status words and decline reasons into the gateway's.
 
 The gRPC status is part of the contract:
 
-- `UNAVAILABLE`: the provider did not take the request (connection refused, `503` before the request was read). Safe to retry or to fall back.
-- `DEADLINE_EXCEEDED`: the request may have reached the provider. The outcome is unknown.
+- `UNAVAILABLE`: the provider did not take the request. Either no connection was obtained (refused, a name that does not resolve, time ran out before a connection existed), or the provider answered `503`. Safe to retry or to fall back. A caller cannot see whether a provider read a request before answering `503`, so the rule is that `503` means nothing was taken, and a provider adapter may map `503` this way only where the provider keeps to it.
+- `DEADLINE_EXCEEDED`: the request may have reached the provider. The outcome is unknown. Every other failure after a connection existed is read the same way: a timeout, a broken or cut answer, any `4xx` or `5xx` other than `503`, a `409` for a reused idempotency key with other data, an answer that belongs to another attempt.
 - `INVALID_ARGUMENT`, `NOT_FOUND` (unknown provider), `UNAUTHENTICATED` as usual.
 
-`Initiate` sends `attempt_id` to the provider as its idempotency key. Calls to a provider have a time limit (`PSPGW_PROVIDER_TIMEOUT`, default 5 s).
+`Initiate` sends `attempt_id` to the provider as its idempotency key. Calls to a provider have a time limit (`PSPGW_PROVIDER_TIMEOUT`, default 5 s). The gateway keeps no state, so `payment_id` travels to the provider and comes back in its webhooks (`alpha`: `metadata.payment_id`; `bravo`: `orderId`).
+
+Decline codes are `insufficient_funds`, `declined`, `invalid_instrument`, `unsupported_instrument`, `unsupported_currency`, `provider_error` and `unknown`. A provider code the adapter does not know becomes `unknown`. `retryable_elsewhere` is true only for `unsupported_instrument` and `unsupported_currency`.
+
+`bravo` takes amounts as decimal strings with two places. The adapter converts on digits, never through floating point, and declines a currency whose minor unit is not one hundredth as `unsupported_currency` without calling the provider.
 
 **Webhooks.** The signature and its timestamp are checked first: HMAC-SHA-256 with a per-provider secret, compared in constant time, timestamp within 5 minutes. A wrong, missing or stale signature is `401`, counted, and nothing is published. A valid webhook is turned into one normalised event and published to `psp.events.v1`; the answer is `200` only after Kafka acknowledged it, otherwise `503`, so the provider sends it again. The gateway keeps no state: a webhook delivered twice is published twice with the same `event_id`, and the core drops the copy.
 
-Metrics: `pspgw_webhooks_total{provider,result}` with `result` in `published`, `bad_signature`, `invalid`, `publish_failed`; `pspgw_provider_requests_total{provider,call,outcome}`; `pspgw_provider_request_duration_seconds{provider,call}`.
+The timestamp tolerance holds in both directions. A body over 64 KiB is `413`. A signed body that cannot be read as an event is `400`. An unknown provider in the path is `404`. The wait for Kafka is bounded by `PSPGW_PUBLISH_TIMEOUT` (default 5 s) and is not cancelled when the sender hangs up. A webhook that was answered `503` may still reach the topic later; the provider's redelivery is then a copy with the same `event_id`. So `503` means "not known to be published", not "not published".
+
+Metrics: `pspgw_webhooks_total{provider,result}` with `result` in `published`, `bad_signature`, `invalid`, `publish_failed` (a count of `503` answers); `pspgw_provider_requests_total{provider,call,outcome}` with `call` in `initiate`, `status` and `outcome` in `accepted`, `declined`, `not_found`, `pending`, `succeeded`, `failed`, `unavailable`, `unknown`; `pspgw_provider_request_duration_seconds{provider,call}`.
 
 ```
 pspgw/
   cmd/pspgw/
-  internal/provider/     the Provider interface and one package per provider (alpha, bravo)
+  internal/provider/     the Provider interface, one package per provider (alpha, bravo),
+                         and providertest: the tests every adapter must pass
   internal/adapters/     grpcapi, webhook (HTTP), kafkaout, metrics
+  internal/auth/         bearer tokens
+  internal/server/       wiring and Run, so tests can start the whole gateway
+  gwtest/                starts a real gateway for the tests of other packages
 ```
+
+| Variable | Default |
+|---|---|
+| `PSPGW_API_TOKENS` | required; comma-separated, each at least 16 characters |
+| `PSPGW_ALPHA_WEBHOOK_SECRET`, `PSPGW_BRAVO_WEBHOOK_SECRET` | required; at least 16 characters |
+| `PSPGW_HTTP_ADDR`, `PSPGW_GRPC_ADDR` | `:8081`, `:50051` |
+| `PSPGW_ALPHA_URL`, `PSPGW_BRAVO_URL` | `http://localhost:8090/alpha`, `http://localhost:8090/bravo` |
+| `PSPGW_KAFKA_BROKERS`, `PSPGW_KAFKA_TOPIC` | `localhost:9092`, `psp.events.v1` |
+| `PSPGW_PROVIDER_TIMEOUT`, `PSPGW_PUBLISH_TIMEOUT` | `5s`, `5s` |
+| `PSPGW_SHUTDOWN_TIMEOUT`, `PSPGW_DRAIN_DELAY` | `15s`, `0s` |
+| `PSPGW_LOG_LEVEL` | `info` |
 
 ## `pspsim`: two fake providers
 
-HTTP, port `8090`. It exists so the failure cases can be shown and tested. It keeps attempts in memory and sends webhooks to the gateway.
+HTTP, port `8090`. It exists so the failure cases can be shown and tested. It keeps attempts in memory and sends webhooks to the gateway. Its API needs no authentication.
+
+Webhooks go to `PSPSIM_WEBHOOK_URL` with the provider's name appended, signed with a per-provider secret, and are sent again with back-off until a `2xx` answer or `PSPSIM_WEBHOOK_ATTEMPTS` tries. The webhooks of one payment go out in the scenario's order. Event ids are random, so a restarted simulator never reuses one. The package `pspsim/sim` starts a simulator inside a test.
 
 | | `alpha` | `bravo` |
 |---|---|---|
@@ -212,16 +237,17 @@ A scenario is chosen by the prefix of the instrument token:
 | Prefix | Behaviour |
 |---|---|
 | `tok_ok_` | accept, then webhook `succeeded` |
-| `tok_decline_` | decline: the payment itself is refused (not retryable elsewhere) |
+| `tok_decline_` | decline: the payment itself is refused for insufficient funds (not retryable elsewhere) |
 | `tok_unsupported_` | `alpha` declines as not supported (retryable elsewhere); `bravo` accepts |
-| `tok_down_` | `alpha` answers `503` without reading the request; `bravo` accepts |
-| `tok_hang_` | the provider takes the request, then does not answer in time; the payment succeeds at the provider and status shows it |
+| `tok_down_` | `alpha` answers `503` and takes nothing; `bravo` accepts |
+| `tok_hang_` | the provider takes the request, then holds its answer for `PSPSIM_HANG_DURATION` (default 30 s, longer than the gateway's limit); the payment succeeds at the provider, no webhook is sent, and only status shows it |
 | `tok_dup_` | accept, then the same success webhook three times |
 | `tok_order_` | accept, then `succeeded` before `pending` |
-| `tok_late_fail_` | accept, `succeeded`, then `failed` |
+| `tok_late_fail_` | accept, `succeeded`, then `failed` with a processing error |
 | `tok_silent_` | accept, succeed, send no webhook; status shows the success |
 | `tok_stuck_` | accept, stay pending for ever, send no webhook |
-| `tok_amount_` | accept, then `succeeded` with another amount |
+| `tok_amount_` | accept, then `succeeded` with one minor unit more |
+| anything else | declined as an invalid instrument (not retryable elsewhere) |
 
 ## Events
 
@@ -248,6 +274,7 @@ Nobody creates topics at run time. The Compose stack creates all three with an i
 | Retries | `Initiate` fails with `UNAVAILABLE` | Retried with back-off and jitter, a bounded number of times, then fallback. |
 | Retries | A record cannot be processed because PostgreSQL is down | The consumer retries without end and commits no offset. An invalid record goes to the dead-letter topic at once. |
 | Retries | The provider retries a webhook because the gateway answered `503` | A second event with the same id; see idempotency. |
+| Retries | Kafka is unreachable while a webhook arrives | `503`; the provider sends it again. The first try may still reach the topic later, as a copy with the same `event_id`. |
 | Partial failure | `payd` dies after the provider accepted and before it stored the answer | The attempt is still `INITIATING`. The runner calls `Initiate` again with the same id. No second attempt is created. |
 | Partial failure | `payd` dies after commit and before the publish | The outbox row is still pending; a relay sends it. |
 | Partial failure | The publish succeeded but marking the row sent failed | The event is published twice. Consumers drop the copy by `event_id`. |
