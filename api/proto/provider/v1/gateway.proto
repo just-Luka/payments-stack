@@ -1,0 +1,92 @@
+syntax = "proto3";
+
+package provider.v1;
+
+option go_package = "github.com/just-Luka/payments-stack/gen/provider/v1;providerv1";
+
+// GatewayService is the only door to payment providers. The payments core
+// calls it; it never talks to a provider itself.
+//
+// The gRPC status carries the one distinction the core depends on:
+//   UNAVAILABLE        the provider did not take the request. Safe to retry
+//                      or to try another provider.
+//   DEADLINE_EXCEEDED  the outcome is unknown. Ask GetStatus before doing
+//                      anything else.
+service GatewayService {
+  // Initiate starts a deposit or a payout at one provider. It is idempotent
+  // on attempt_id: the same attempt sent twice starts one payment.
+  rpc Initiate(InitiateRequest) returns (InitiateResponse);
+
+  // GetStatus asks the provider what happened to an attempt.
+  rpc GetStatus(GetStatusRequest) returns (GetStatusResponse);
+}
+
+enum Direction {
+  DIRECTION_UNSPECIFIED = 0;
+  DIRECTION_DEPOSIT = 1;
+  DIRECTION_WITHDRAWAL = 2;
+}
+
+enum Method {
+  METHOD_UNSPECIFIED = 0;
+  METHOD_CARD = 1;
+  METHOD_BANK_TRANSFER = 2;
+  METHOD_EWALLET = 3;
+}
+
+enum InitiateResult {
+  INITIATE_RESULT_UNSPECIFIED = 0;
+  // The provider took the request. The final outcome comes later, as an event.
+  INITIATE_RESULT_ACCEPTED = 1;
+  // The provider refused the request. This is final for this attempt.
+  INITIATE_RESULT_DECLINED = 2;
+}
+
+enum AttemptStatus {
+  ATTEMPT_STATUS_UNSPECIFIED = 0;
+  // The provider has never seen this attempt id.
+  ATTEMPT_STATUS_NOT_FOUND = 1;
+  ATTEMPT_STATUS_PENDING = 2;
+  ATTEMPT_STATUS_SUCCEEDED = 3;
+  ATTEMPT_STATUS_FAILED = 4;
+}
+
+message InitiateRequest {
+  // Chosen by the core; also the idempotency key sent to the provider.
+  string attempt_id = 1;
+  string payment_id = 2;
+  // Provider name, for example "alpha".
+  string provider = 3;
+  Direction direction = 4;
+  // Amount in minor units of the currency, for example cents. Greater than 0.
+  int64 amount_minor = 5;
+  // ISO 4217, three upper-case letters.
+  string currency = 6;
+  Method method = 7;
+  // Opaque token for the payer's instrument. Never a card number or an IBAN.
+  string instrument_token = 8;
+}
+
+message InitiateResponse {
+  InitiateResult result = 1;
+  // The provider's own reference. Set when accepted.
+  string provider_ref = 2;
+  // Set when declined: the provider's reason, normalised.
+  string decline_code = 3;
+  // Set when declined: true if another provider may still succeed (for
+  // example the provider does not support the instrument), false if the
+  // payment itself was refused (for example insufficient funds).
+  bool retryable_elsewhere = 4;
+}
+
+message GetStatusRequest {
+  string attempt_id = 1;
+  string provider = 2;
+}
+
+message GetStatusResponse {
+  AttemptStatus status = 1;
+  string provider_ref = 2;
+  // Set when failed.
+  string failure_code = 3;
+}
