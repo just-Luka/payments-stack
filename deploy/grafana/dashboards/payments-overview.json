@@ -31,7 +31,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(payd_payments_needs_review)",
+          "expr": "max(payd_payments_needs_review)",
           "legendFormat": "need review",
           "datasource": {
             "type": "prometheus",
@@ -140,7 +140,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(payd_outbox_pending)",
+          "expr": "max(payd_outbox_pending)",
           "legendFormat": "waiting",
           "datasource": {
             "type": "prometheus",
@@ -393,7 +393,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(payd_outbox_pending)",
+          "expr": "max(payd_outbox_pending)",
           "legendFormat": "rows waiting",
           "datasource": {
             "type": "prometheus",
