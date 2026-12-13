@@ -155,7 +155,8 @@ Events of one payment can arrive in any order and more than once:
 
 | Event | State | What happens |
 |---|---|---|
-| `PENDING` | any | recorded; nothing else |
+| `PENDING` | `PROCESSING`, for the payment's attempt while it is `INITIATING` or `UNKNOWN` | recorded; the attempt becomes `ACCEPTED`, because the event proves the provider has it, as a `PENDING` status answer does |
+| `PENDING` | anything else | recorded; nothing else |
 | `SUCCEEDED` | `PROCESSING`, amount and currency match | settle, `COMPLETED` |
 | `SUCCEEDED` | `PROCESSING`, amount or currency differ | the attempt is `SUCCEEDED`, the payment `NEEDS_REVIEW`; nothing is settled; counted as a contradiction |
 | `FAILED` | `PROCESSING` | attempt `FAILED`; next provider or `FAILED` |

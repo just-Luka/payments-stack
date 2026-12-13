@@ -680,6 +680,69 @@ func TestAnEarlyNotFoundNeverSchedulesPastTheDeadline(t *testing.T) {
 	}
 }
 
+// A provider that reports an attempt as pending has it, whichever way the
+// report comes. After that a "not found" proves nothing any more.
+func TestAPendingEventProvesTheProviderHasTheAttempt(t *testing.T) {
+	for _, state := range []domain.AttemptState{domain.AttemptInitiating, domain.AttemptUnknown} {
+		t.Run(string(state), func(t *testing.T) {
+			p := payment(domain.Deposit, domain.PaymentProcessing)
+			pending := providerEvent(a1, "alpha", domain.StatusPending, 25000)
+			pending.ProviderRef = "ch_1"
+			r := machine.Apply(p, []domain.Attempt{attempt(a1, "alpha", state)}, pending)
+
+			a := r.Attempts[0]
+			if a.State != domain.AttemptAccepted || a.ProviderRef != "ch_1" || !a.UpdatedAt.Equal(now) {
+				t.Fatalf("the attempt is %s with reference %q, changed at %v; want ACCEPTED, ch_1, now", a.State, a.ProviderRef, a.UpdatedAt)
+			}
+			if want := now.Add(policy.StatusAfter); !r.Payment.NextActionAt.Equal(want) {
+				t.Errorf("next action at %v, want %v: the status is asked when no event comes", r.Payment.NextActionAt, want)
+			}
+			var types []string
+			for _, e := range r.Effects {
+				if e.Kind == domain.EffectRecordHistory {
+					types = append(types, e.History.Type)
+				}
+				if e.Kind == domain.EffectCallInitiate || e.Kind == domain.EffectChooseRoute {
+					t.Errorf("effect %v after a pending event", e.Kind)
+				}
+			}
+			if !slices.Equal(types, []string{"provider_event.pending", "attempt.accepted"}) {
+				t.Errorf("history types %v", types)
+			}
+
+			// However late, "not found" no longer fails the attempt.
+			r = machine.Apply(r.Payment, r.Attempts, domain.Event{
+				Kind: domain.EventStatusAnswered, At: now.Add(10 * time.Minute), AttemptID: a1, Status: domain.StatusNotFound,
+			})
+			if got := r.Attempts[0].State; got != domain.AttemptAccepted {
+				t.Errorf("after a later \"not found\" the attempt is %s, want ACCEPTED", got)
+			}
+			// And the answer to Initiate that comes after the event changes nothing.
+			late := machine.Apply(r.Payment, r.Attempts, domain.Event{
+				Kind: domain.EventInitiateAnswered, At: now, AttemptID: a1, Initiate: domain.InitiateUnavailable,
+			})
+			if late.Verdict != domain.Ignored {
+				t.Errorf("a late answer to Initiate was not ignored: %v", late.Verdict)
+			}
+		})
+	}
+
+	// It proves nothing about an attempt it does not name correctly.
+	p := payment(domain.Deposit, domain.PaymentProcessing)
+	for name, e := range map[string]domain.Event{
+		"under another provider's name": providerEvent(a1, "bravo", domain.StatusPending, 25000),
+		"for another attempt":           providerEvent(a9, "alpha", domain.StatusPending, 25000),
+	} {
+		r := machine.Apply(p, []domain.Attempt{attempt(a1, "alpha", domain.AttemptUnknown)}, e)
+		if got := r.Attempts[0].State; got != domain.AttemptUnknown {
+			t.Errorf("a pending event %s made the attempt %s", name, got)
+		}
+		if !r.Payment.NextActionAt.Equal(p.NextActionAt) {
+			t.Errorf("a pending event %s moved the next action", name)
+		}
+	}
+}
+
 func TestStatusQuestionsForAnUnknownAttemptBackOffUpToTheSweepInterval(t *testing.T) {
 	p := payment(domain.Deposit, domain.PaymentProcessing)
 	attempts := []domain.Attempt{attempt(a1, "alpha", domain.AttemptUnknown)}

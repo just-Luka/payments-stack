@@ -375,6 +375,67 @@ func TestAProviderThatTakesThePaymentAfterSayingNotFoundKeepsIt(t *testing.T) {
 	})
 }
 
+// A provider's own "pending" webhook shows that it has the attempt, just
+// as a pending status answer does. After it, "not found" is no reason to
+// try another provider.
+func TestAPendingEventProvesTheProviderHasTheAttempt(t *testing.T) {
+	everywhere(t, func(t *testing.T, f *fixture) {
+		f.gateway.ScriptInitiate("alpha", apptest.DeadlineExceeded())
+		f.gateway.ScriptStatus("alpha", apptest.Status(domain.StatusNotFound, ""))
+		p := f.create(domain.Deposit, "acc_1", 25000)
+		f.drain()
+		a := f.wantAttempts(p.ID, "alpha UNKNOWN")[0]
+
+		if got := f.apply(f.eventFor(p, a, "PENDING")); got != app.EventApplied {
+			t.Fatalf("the pending event was %s", got)
+		}
+		d := f.wantState(p.ID, domain.PaymentProcessing)
+		f.wantAttempts(p.ID, "alpha ACCEPTED")
+		if got := historyTypes(d); !slices.Equal(got[len(got)-2:], []string{"provider_event.pending", "attempt.accepted"}) {
+			t.Errorf("history %v", got)
+		}
+		if f.metrics.Count("attempt", "alpha", "accepted") != 1 {
+			t.Error("the accepted attempt was not counted")
+		}
+
+		// Long after the minimum time the provider says "not found".
+		f.env.pass(testPolicy().NotFoundAfter + testPolicy().StatusAfter)
+		f.drain()
+		f.wantAttempts(p.ID, "alpha ACCEPTED")
+		if f.gateway.StatusCalls(a.ID) != 1 {
+			t.Errorf("the status was asked for %d times, want 1", f.gateway.StatusCalls(a.ID))
+		}
+	})
+}
+
+// The same for an attempt whose Initiate has not been answered yet: the
+// event is faster than the answer, and no further call is needed.
+func TestAPendingEventForAnAttemptThatIsStillInitiating(t *testing.T) {
+	everywhere(t, func(t *testing.T, f *fixture) {
+		f.gateway.ScriptInitiate("alpha", apptest.Unavailable())
+		p := f.create(domain.Deposit, "acc_1", 25000)
+		f.drain()
+		a := f.wantAttempts(p.ID, "alpha INITIATING")[0]
+
+		if got := f.apply(f.eventFor(p, a, "PENDING")); got != app.EventApplied {
+			t.Fatalf("the pending event was %s", got)
+		}
+		f.wantAttempts(p.ID, "alpha ACCEPTED")
+
+		// The retry that was scheduled is not made.
+		f.env.pass(testPolicy().InitiateBackoffMax)
+		f.drain()
+		if calls := f.gateway.InitiateCalls(a.ID); calls != 1 {
+			t.Errorf("Initiate was called %d times, want 1", calls)
+		}
+		if got := f.apply(f.eventFor(p, a, "SUCCEEDED")); got != app.EventApplied {
+			t.Fatalf("the success event was %s", got)
+		}
+		f.wantState(p.ID, domain.PaymentCompleted)
+		f.wantAttempts(p.ID, "alpha SUCCEEDED")
+	})
+}
+
 func TestDeadlineExceededWhereTheProviderDidTakeThePayment(t *testing.T) {
 	everywhere(t, func(_ *testing.T, f *fixture) {
 		f.gateway.ScriptInitiate("alpha", apptest.DeadlineExceeded())

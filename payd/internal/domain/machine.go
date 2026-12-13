@@ -607,16 +607,30 @@ func (s *step) providerEvent(e Event) {
 	what := fmt.Sprintf("event %s: %s says %s for attempt %s, %s %s",
 		e.EventID, e.Provider, e.Status, e.AttemptID, FormatMinor(e.AmountMinor), e.Currency)
 
-	if e.Status == StatusPending {
-		s.history("provider_event.pending", what)
-		return
-	}
-
 	// An attempt id under another provider's name is not that attempt.
 	a := s.attempt(e.AttemptID)
 	if a != nil && a.Provider != e.Provider {
 		a = nil
 	}
+
+	if e.Status == StatusPending {
+		s.history("provider_event.pending", what)
+		if a != nil && s.p.State == PaymentProcessing && (a.State == AttemptInitiating || a.State == AttemptUnknown) {
+			// The provider knows the attempt, so it took it, as a
+			// pending status answer would show. From now on "not found"
+			// cannot mean "never arrived", and an answer to Initiate
+			// that comes after this is not needed.
+			a.State = AttemptAccepted
+			a.UpdatedAt = s.at
+			if e.ProviderRef != "" {
+				a.ProviderRef = e.ProviderRef
+			}
+			s.history("attempt.accepted", fmt.Sprintf("event %s: %s has attempt %s", e.EventID, a.Provider, a.ID))
+			s.schedule(s.at.Add(s.policy.StatusAfter))
+		}
+		return
+	}
+
 	amountMatches := e.AmountMinor == s.p.AmountMinor && e.Currency == s.p.Currency
 	agrees := a != nil &&
 		((e.Status == StatusFailed && a.State == AttemptFailed) ||
