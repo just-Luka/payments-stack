@@ -219,6 +219,7 @@ On a stop signal: readiness fails, the drain delay passes, the HTTP server stops
 - The client tells "the gateway said unavailable" from "the library made it up" by whether response metadata arrived; a proxy between the two services could blur that.
 - No TLS or SASL options for Kafka or the gateway. No per-step time limit against a database connection that accepts and never answers.
 - Tested with one Kafka broker and one PostgreSQL node.
+- A gateway that cannot be reached for more than a few seconds fails the payments started during it with `provider_unavailable`: each provider of the route is tried four times in about three and a half seconds and then given up. No money moves and no provider was asked, so this is safe, but it is not kind. Attempts a provider had already accepted wait and finish when the gateway is back.
 
 ## `pspgw`: the provider gateway
 
@@ -357,6 +358,39 @@ Host ports are chosen so that this stack can run next to `fincrime-stack`.
 | Prometheus | 9090 | 9190 |
 | Grafana | 3000 | 3100 |
 
+Every host port is bound to `127.0.0.1`. The values in `.env.example` are demo values and say so; they are also the defaults in `compose.yaml`, so the stack starts without a `.env` file.
+
+Each of the three topics (`psp.events.v1`, its dead-letter topic and `payments.events.v1`) has three partitions on the one broker. That is enough to show the keying: the records of one payment are always in one partition and so in order.
+
+The stack shortens four timings so that the slow scenarios of the demo finish in about half a minute: status is asked after 3 s instead of 30 s, the payment deadline is 30 s instead of 15 min, the gateway's time limit for a provider call is 2 s instead of 5 s, and the fake provider's "hang" lasts 4 s instead of 30 s. A deployment would start from the defaults.
+
+## Operations
+
+`make up` builds the three images and starts the stack; it returns when every service is healthy. `make demo` runs `scripts/demo.sh`, which is also the end-to-end test in CI: fifteen scenarios through the public API, then a check that the ledger sums to zero and a check of the payment events on Kafka. It exits non-zero on a wrong result and can be run again against the same stack.
+
+Prometheus scrapes `payd` and `pspgw` every five seconds and evaluates eight alert rules in `deploy/prometheus/alerts.yml`. Each rule has a test in `alerts_test.yml` and a page in [`docs/runbooks/`](runbooks/README.md).
+
+| Alert | Fires when |
+|---|---|
+| `LedgerImbalance` | the balances of a currency do not sum to zero |
+| `ServiceDown` | `payd` or `pspgw` could not be scraped for one minute |
+| `ConsumerRetrying` | `payd` keeps failing on a provider event for two minutes |
+| `PaymentsNeedReview` | at least one payment is in `NEEDS_REVIEW` |
+| `OutboxStalled` | the oldest unsent outbox row is older than a minute, for two minutes |
+| `ProviderFailing` | more than a fifth of at least twenty calls to a provider ended unavailable or unknown, for five minutes |
+| `WebhookSignatureFailures` | a webhook with a bad signature arrived in the last ten minutes |
+| `ProviderEventsDeadLettered` | a provider event was sent to the dead-letter topic in the last ten minutes |
+
+There is no Alertmanager in the stack: the alerts are visible in Prometheus, and nothing sends them anywhere. The demo leaves two payments in `NEEDS_REVIEW` on purpose, so `PaymentsNeedReview` fires after it.
+
+Things to know when reading the numbers:
+
+- `payd_payments_total` counts a payment once for every state it enters, not once per payment. The number of payments is the series with `state="CREATED"`.
+- The gauges (`payd_outbox_pending`, `payd_outbox_oldest_age_seconds`, `payd_payments_needs_review`, `payd_ledger_imbalance_minor`) are measured every five seconds, so they are up to five seconds behind.
+- The container health checks ask `/healthz`, which says only that the process answers. `/readyz` is what a load balancer should ask; the Kubernetes manifests use it for readiness.
+
+`deploy/k8s/` holds a kustomize base for the two services. It is checked against the API schemas in CI and has not been run on a cluster.
+
 ## Not in the first version
 
-A real risk check behind the `RiskChecker` port, reconciliation against a provider's settlement file, refunds, chargebacks, partial amounts, fees, currency conversion, real providers and card data, routing by measured success rate, tracing, a back-office screen for payments in `NEEDS_REVIEW`, and running the Kubernetes manifests on a cluster.
+A real risk check behind the `RiskChecker` port, reconciliation against a provider's settlement file, refunds, chargebacks, partial amounts, fees, currency conversion, real providers and card data, routing by measured success rate, tracing, a back-office screen for payments in `NEEDS_REVIEW`, an Alertmanager with a route to a person, TLS between the services, more than one broker or database node, and running the Kubernetes manifests on a cluster.
