@@ -26,3 +26,7 @@ make k8s-validate                   # render and check against the API schemas
 - A rolling update starts a new pod before it stops an old one, and a node drain may take one pod of each service at a time.
 - A changed setting in `payd.env` or `pspgw.env` changes the name of the generated ConfigMap, and that rolls the pods.
 - The pods carry `prometheus.io/*` annotations. They work with a Prometheus that discovers pods by annotation; with the Prometheus Operator, add a PodMonitor instead.
+
+## Known weak point
+
+The gateway's readiness checks Kafka, and one Service carries both of its ports. While Kafka is down every gateway pod is unready, so the Service has no endpoints for the gRPC port either, although starting a payment at a provider needs no Kafka. `payd` then cannot reach the gateway and, after a few tries, fails the payments that are started with `provider_unavailable`. No money moves, but payments fail that need not. A second Service for the gRPC port with `publishNotReadyAddresses: true` would avoid it; it is left out because nothing here has run on a cluster to show that it behaves.
