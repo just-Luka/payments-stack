@@ -33,7 +33,10 @@ const (
 // The gRPC status carries the one distinction the core depends on:
 //
 //	UNAVAILABLE        the provider did not take the request. Safe to retry
-//	                   or to try another provider.
+//	                   or to try another provider. The gateway marks its own
+//	                   UNAVAILABLE with the trailer "x-pspgw-status:
+//	                   not-taken". Without the trailer the status was made
+//	                   by something on the way and the outcome is unknown.
 //	DEADLINE_EXCEEDED  the outcome is unknown. Ask GetStatus before doing
 //	                   anything else.
 type GatewayServiceClient interface {
@@ -82,7 +85,10 @@ func (c *gatewayServiceClient) GetStatus(ctx context.Context, in *GetStatusReque
 // The gRPC status carries the one distinction the core depends on:
 //
 //	UNAVAILABLE        the provider did not take the request. Safe to retry
-//	                   or to try another provider.
+//	                   or to try another provider. The gateway marks its own
+//	                   UNAVAILABLE with the trailer "x-pspgw-status:
+//	                   not-taken". Without the trailer the status was made
+//	                   by something on the way and the outcome is unknown.
 //	DEADLINE_EXCEEDED  the outcome is unknown. Ask GetStatus before doing
 //	                   anything else.
 type GatewayServiceServer interface {
