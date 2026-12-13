@@ -30,7 +30,7 @@ Provider protocol code changes for other reasons, and at another pace, than mone
 - **Identifiers** are UUIDs unless stated. A client `account_id` is 1 to 64 characters of `[A-Za-z0-9_-]`.
 - **Instruments** are opaque tokens. A card number or an IBAN never enters this system.
 - **Unknown is not failure.** A timeout never makes a payment fail. Only a provider's own answer does.
-- **At most one live attempt per payment.** A second provider is tried only after the first has definitely failed.
+- **At most one live attempt per payment.** A second provider is tried only after the first has definitely failed. The database enforces a stronger form: a partial unique index allows one attempt per payment that is not `FAILED`, and one attempt per provider and payment.
 - **Delivery is at least once.** Every consumer is idempotent on `event_id`.
 - **Every money movement is a ledger transfer** with a unique key, so asking twice moves money once.
 
@@ -40,7 +40,9 @@ Schema `ledger`, tables `account` and `transfer`. This is a two-sided transfer l
 
 Accounts: per client and currency one `available` and one `held`; per provider and currency one `clearing`. Client accounts cannot go below zero. Provider clearing accounts can. The sum of all balances in one currency is always zero.
 
-One row per transfer: `from_account`, `to_account`, `amount_minor`, `currency`, `kind`, `payment_id`, unique on (`payment_id`, `kind`). Balances are kept on `account` and changed in the same transaction as the transfer row. A debit of a client account is a conditional update (`… WHERE balance_minor >= amount`) with a `CHECK` constraint behind it. The rows of two accounts are always locked in ascending account id, so two transfers cannot deadlock.
+One row per transfer: `from_account`, `to_account`, `amount_minor`, `currency`, `kind`, `payment_id`, unique on (`payment_id`, `kind`). Balances are kept on `account` and changed in the same transaction as the transfer row. A debit of a client account is a conditional update (`… WHERE balance_minor >= amount`) with a `CHECK` constraint behind it. The rows of two accounts are always locked in ascending account id, so two transfers cannot deadlock. Accounts are created on first use.
+
+Asking for the same transfer again answers "already there" and changes nothing; the same kind with other data for the same payment is an error. A settlement or a release needs this payment's own open hold of the same amount, and a second partial unique index lets a hold end exactly once: a payment can have a `WITHDRAWAL_SETTLE` or a `WITHDRAWAL_RELEASE`, never both.
 
 | Transfer kind | From | To | When |
 |---|---|---|---|
@@ -59,7 +61,7 @@ REST, port `8080`. Callers authenticate with a bearer token from the environment
 |---|---|
 | `POST /v1/payments` | Create a deposit or a withdrawal. Header `Idempotency-Key` is required (1 to 128 visible ASCII characters). Answers `202` with the payment. |
 | `GET /v1/payments/{id}` | The payment, its attempts with the routing reason of each, and its history. |
-| `GET /v1/accounts/{account_id}/balances` | `available` and `held` per currency. |
+| `GET /v1/accounts/{account_id}/balances` | `{"account_id", "balances": [{"currency", "available_minor", "held_minor"}]}`. An account exists once it has a ledger account. |
 | `GET /healthz`, `GET /readyz`, `GET /metrics` | Liveness; readiness (PostgreSQL, Kafka and the gateway answer); Prometheus metrics. |
 
 Create request:
@@ -71,21 +73,32 @@ Create request:
 | `amount_minor` | integer | greater than 0 |
 | `currency` | string | three upper-case letters |
 | `method` | enum | `CARD`, `BANK_TRANSFER` or `EWALLET` |
-| `instrument_token` | string | required, 8 to 128 characters |
+| `instrument_token` | string | required, 8 to 128 visible ASCII characters; never returned and never logged in full |
 
 Payment in responses: `id`, `account_id`, `direction`, `amount_minor`, `currency`, `method`, `state`, `failure_code` (when failed), `created_at`, `updated_at`; on `GET` also `attempts[]` (`id`, `provider`, `state`, `routing_reason`, `provider_ref`, `failure_code`, `created_at`) and `history[]` (`at`, `type`, `detail`).
 
-| Case | Status |
-|---|---|
-| invalid input (the first failing field is named), missing `Idempotency-Key` | `400` |
-| missing or wrong token | `401` |
-| unknown payment or account | `404` |
-| the same `Idempotency-Key` with a different body | `409` |
-| a withdrawal without enough available funds; nothing is stored | `422` |
-| no route for this method and currency; nothing is stored | `422` |
-| PostgreSQL unreachable | `503` with `Retry-After` |
+| Case | Status | `code` |
+|---|---|---|
+| a new payment | `202` | |
+| the same `Idempotency-Key` with the same body, also when many copies arrive at once | `200` with the stored payment | |
+| invalid input (the first failing field is named), missing `Idempotency-Key` | `400` | `INVALID_ARGUMENT` |
+| missing or wrong token | `401` | `UNAUTHENTICATED` |
+| unknown payment or account, or an id of the wrong form | `404` | `NOT_FOUND` |
+| a method the path does not have | `405` with `Allow` | `METHOD_NOT_ALLOWED` |
+| the same `Idempotency-Key` with a different body | `409` | `IDEMPOTENCY_CONFLICT` |
+| a body over 64 KiB | `413` | `PAYLOAD_TOO_LARGE` |
+| a body that is not JSON by its content type | `415` | `UNSUPPORTED_MEDIA_TYPE` |
+| a withdrawal without enough available funds; nothing is stored | `422` | `INSUFFICIENT_FUNDS` |
+| no route for this method and currency; nothing is stored | `422` | `NO_ROUTE` |
+| PostgreSQL unreachable | `503` with `Retry-After` | `UNAVAILABLE` |
 
-The same key with the same body returns the stored payment with `200`, also when many copies arrive at once. Error bodies are `{"error":{"code","message","field"}}`.
+Error bodies are `{"error":{"code","message","field"}}`.
+
+Input is read strictly: field names must match in case, a field given twice or a field the API does not know is refused, and the body must be valid UTF-8.
+
+The `Idempotency-Key` is unique for the whole service, not per account. A request that stores nothing (`400`, `422`) does not use up its key. A repeat is recognised before the route is looked up, so it is answered from what is stored even if the routing table has changed since.
+
+`failure_code` is set only on a `FAILED` payment. The core's own codes are `risk_refused`, `no_route`, `declined`, `failed`, `provider_unavailable` and `not_found_at_provider`; otherwise it is the provider's code.
 
 For a withdrawal the payment row and the `WITHDRAWAL_HOLD` transfer are written in one transaction. `POST` never calls a provider: it stores the payment and returns; the saga runner does the rest.
 
@@ -98,7 +111,7 @@ Attempt states: `INITIATING` (the row is written before the provider is called),
 | Step | Deposit | Withdrawal |
 |---|---|---|
 | 1 Create | store the payment | store the payment and hold the funds, in one transaction |
-| 2 Risk check | ask the `RiskChecker` port (always allows in this version) | the same; a refusal releases the hold |
+| 2 Risk check | ask the `RiskChecker` port (always allows in this version). A refusal fails the payment with `risk_refused`. No answer is not a refusal: the check is asked again | the same; a refusal also releases the hold |
 | 3 Route | pick the first provider of the route for (method, currency) that has not failed for this payment; store the choice and its reason on a new attempt | the same |
 | 4 Initiate | `Initiate` at the gateway, with the attempt id | the same |
 | 5 Wait | for a provider event from Kafka, or for the sweeper's status query | the same |
@@ -106,7 +119,9 @@ Attempt states: `INITIATING` (the row is written before the provider is called),
 
 The state machine is a pure function in `internal/domain`: state and event in, new state and a list of effects out. The runner executes effects.
 
-A worker claims a due payment in a short transaction (`FOR UPDATE SKIP LOCKED`, a `claimed_until` stamp from the database clock), calls the gateway with no transaction open, then stores the result in a second transaction that checks the claim is still its own.
+A worker claims a due payment in a short transaction (`FOR UPDATE SKIP LOCKED`, a `claimed_until` stamp from the database clock and a fresh `claim_token`), calls the gateway with no transaction open, then stores the result in a second transaction that checks the token is still on the row. The token is what is checked, not the time: a claim that has run out but was not taken over is still its owner's. A worker whose claim was taken over stores nothing. If an answer cannot be stored, the claim is left to run out (one minute by default) before anyone calls again.
+
+Every payment that is not final has a `next_action_at`. Retries, status questions and the deadline are all such times, and the same claim query finds them; nothing sleeps.
 
 How a gateway answer is read:
 
@@ -115,12 +130,12 @@ How a gateway answer is read:
 | `ACCEPTED` | `ACCEPTED` | wait for the event |
 | `DECLINED`, `retryable_elsewhere` true | `FAILED` | next provider of the route, or `FAILED` if none is left |
 | `DECLINED`, `retryable_elsewhere` false | `FAILED` | the payment is `FAILED` |
-| `UNAVAILABLE` | stays `INITIATING` | retry with back-off and jitter, a bounded number of times; then the attempt is `FAILED` and the next provider is tried |
+| `UNAVAILABLE` | stays `INITIATING` | retry with back-off and jitter (4 tries by default, 0.5 s doubling to 8 s); then the attempt is `FAILED` and the next provider is tried. One exception: if an earlier call for this attempt was sent and its answer was never stored (a crash, a lost claim), the provider may have taken it, so the attempt becomes `UNKNOWN` and the status is asked first |
 | `DEADLINE_EXCEEDED`, any other error | `UNKNOWN` | ask `GetStatus` until there is an answer or the deadline passes |
 
-How a status answer is read: `SUCCEEDED` and `FAILED` are applied like the provider event would be; `PENDING` means keep waiting; `NOT_FOUND` for an attempt that is `UNKNOWN` means the provider never took it, so the attempt is `FAILED` and fallback is safe.
+How a status answer is read: `SUCCEEDED` and `FAILED` are applied like the provider event would be. `PENDING` means keep waiting, and for an attempt that is `UNKNOWN` or still `INITIATING` it also proves the provider has it, so the attempt becomes `ACCEPTED`. `NOT_FOUND` for an attempt that is `UNKNOWN` means the provider never took it, so the attempt is `FAILED` and fallback is safe; for an `ACCEPTED` attempt it changes nothing and the question is asked again.
 
-**The sweeper** asks for the status of attempts that have been `ACCEPTED` or `UNKNOWN` for longer than `PAYD_STATUS_AFTER` (default 30 s). A payment that is still not final at its deadline (`PAYD_PAYMENT_DEADLINE`, default 15 minutes after creation) becomes `NEEDS_REVIEW`: funds that were held stay held, and a person decides.
+**Sweeping** is part of the saga runner, not a process of its own. An `ACCEPTED` attempt is asked for its status after `PAYD_STATUS_AFTER` (default 30 s); an `UNKNOWN` one after 2 s, doubling up to the same value. A payment that is still not final at its deadline (`PAYD_PAYMENT_DEADLINE`, default 15 minutes after creation) becomes `NEEDS_REVIEW`: funds that were held stay held, and a person decides. An attempt of a payment in `NEEDS_REVIEW` still records the provider's later word, so the person sees it; no money moves and the payment stays in review.
 
 **Routing** is a fixed, versioned list in `payd/routing/routes.json`: for each (method, currency) an ordered list of providers. The reason stored on an attempt says which rule chose the provider and why earlier ones were skipped.
 
@@ -128,7 +143,7 @@ How a status answer is read: `SUCCEEDED` and `FAILED` are applied like the provi
 
 `payd` consumes `psp.events.v1` in consumer group `payd`. For each record, in one database transaction:
 
-1. Parse and validate. A record that can never be processed goes to `psp.events.v1.dlt` with reason headers, as it was.
+1. Parse and validate. A record that can never be processed goes to `psp.events.v1.dlt` with reason headers, as it was. An event for a payment that does not exist is such a record.
 2. Insert `event_id` into `inbox`. If it was already there, stop: it is a duplicate.
 3. Lock the payment row. Feed the event to the state machine. Write the new state, the ledger transfer, the history row and the outbox row.
 
@@ -140,14 +155,14 @@ Events of one payment can arrive in any order and more than once:
 |---|---|---|
 | `PENDING` | any | recorded; nothing else |
 | `SUCCEEDED` | `PROCESSING`, amount and currency match | settle, `COMPLETED` |
-| `SUCCEEDED` | `PROCESSING`, amount or currency differ | `NEEDS_REVIEW`; nothing is settled |
+| `SUCCEEDED` | `PROCESSING`, amount or currency differ | the attempt is `SUCCEEDED`, the payment `NEEDS_REVIEW`; nothing is settled; counted as a contradiction |
 | `FAILED` | `PROCESSING` | attempt `FAILED`; next provider or `FAILED` |
 | `SUCCEEDED` or `FAILED` | already final | recorded in the history as a contradiction if it disagrees with the final state, and counted. Nothing is reversed. |
-| any | for an attempt that is not the payment's live attempt | recorded and counted; a success for an attempt the system had given up on moves the payment to `NEEDS_REVIEW` |
+| any | for an attempt that is not the payment's live attempt, or under another provider's name than the attempt's | recorded and counted as a contradiction; a success for such an attempt while the payment is not final moves the payment to `NEEDS_REVIEW` |
 
 ### Outbox
 
-Every state change of a payment writes a row to `outbox` in the same transaction. A relay claims the oldest pending rows of payments that have no row under a live claim, publishes with no transaction open, one row per payment at a time, marks the acknowledged rows sent and releases the rest. Several relays can run together. One payment's events stay in order; an event can be published twice, never lost.
+Every state change of a payment writes a row to `outbox` in the same transaction. A relay claims the oldest pending rows of payments that have no row under a live claim, publishes with no transaction open, one row per payment at a time, marks the acknowledged rows sent and releases the rest. Several relays can run together. One payment's events stay in order; an event can be published twice, never lost. Only the earliest unsent row of a payment can be claimed. A relay's claim carries a token, and marking rows sent or releasing them needs it, so a relay whose claim was taken over cannot mark a row the new owner is still sending. History rows and outbox rows are numbered per payment by counters on the payment row, so a step that runs twice writes each row once.
 
 ### Code layout
 
@@ -156,9 +171,12 @@ payd/
   cmd/payd/              wiring and main
   internal/domain/       Payment, Attempt, state machine, routing, money: standard library only
   internal/ledger/       accounts and transfers behind one interface; its own SQL
-  internal/app/          use cases and ports: PaymentStore, Ledger, ProviderGateway, RiskChecker, Outbox, Clock
-  internal/adapters/     httpapi, pgstore, gatewayclient (gRPC), kafkain, kafkaout, metrics
-  internal/worker/       saga runner, outbox relay, sweeper, and the pool they share
+  internal/app/          use cases and ports: PaymentStore, Ledger, ProviderGateway, RiskChecker, Outbox, Metrics, Clock
+  internal/adapters/     httpapi, pgstore, gatewayclient (gRPC), kafkain, kafkaout, metrics,
+                         and memstore: the in-memory model the property test runs on
+  internal/worker/       saga runner and outbox relay
+  internal/auth/         bearer tokens
+  internal/apptest/      fakes for tests: a scripted gateway, a clock, counting metrics
   migrations/            numbered SQL files, applied at start under an advisory lock
   routing/routes.json
 ```
@@ -167,7 +185,7 @@ Dependencies point inwards: `adapters, worker → app → domain`. SQL is writte
 
 ### Metrics
 
-`payd_payments_total{direction,state}`; `payd_attempts_total{provider,outcome}`; `payd_saga_step_duration_seconds{step}`; `payd_provider_events_total{result}` with `result` in `applied`, `duplicate`, `contradiction`, `invalid`; `payd_outbox_pending`; `payd_outbox_oldest_age_seconds`; `payd_payments_needs_review` (gauge); `payd_ledger_imbalance_minor{currency}` (a periodic check that balances sum to zero); `payd_consume_failures_total` (failed attempts on readable records).
+`payd_payments_total{direction,state}`; `payd_attempts_total{provider,outcome}`; `payd_saga_step_duration_seconds{step}`; `payd_provider_events_total{result}` with `result` in `applied`, `duplicate`, `contradiction`, `invalid`; `payd_outbox_pending`; `payd_outbox_oldest_age_seconds`; `payd_payments_needs_review` (gauge); `payd_ledger_imbalance_minor{currency}` (a periodic check that balances sum to zero); `payd_consume_failures_total` (failed attempts on readable records). The `outcome` of `payd_attempts_total` is the attempt's state in lower case; the steps of `payd_saga_step_duration_seconds` are `risk_check`, `initiate` and `status`.
 
 ## `pspgw`: the provider gateway
 
@@ -276,6 +294,8 @@ Nobody creates topics at run time. The Compose stack creates all three with an i
 | Retries | The provider retries a webhook because the gateway answered `503` | A second event with the same id; see idempotency. |
 | Retries | Kafka is unreachable while a webhook arrives | `503`; the provider sends it again. The first try may still reach the topic later, as a copy with the same `event_id`. |
 | Partial failure | `payd` dies after the provider accepted and before it stored the answer | The attempt is still `INITIATING`. The runner calls `Initiate` again with the same id. No second attempt is created. |
+| Partial failure | `payd` dies after the provider accepted, and the repeated `Initiate` is answered `UNAVAILABLE` until the tries are used up | The attempt becomes `UNKNOWN`, not `FAILED`. The status is asked before anything else. |
+| Partial failure | PostgreSQL drops its connections in the middle of a step | The call fails as unavailable; nothing is half written; the repeat finishes the step. |
 | Partial failure | `payd` dies after commit and before the publish | The outbox row is still pending; a relay sends it. |
 | Partial failure | The publish succeeded but marking the row sent failed | The event is published twice. Consumers drop the copy by `event_id`. |
 | Partial failure | The gateway published the event but its `200` never reached the provider | The provider sends again; the core drops the copy. |
@@ -284,6 +304,8 @@ Nobody creates topics at run time. The Compose stack creates all three with an i
 | Ordering | A success arrives after the deadline moved the payment to `NEEDS_REVIEW` | It stays `NEEDS_REVIEW`; the event is stored on it. A person decides. |
 | Concurrency | Two withdrawals of one account at once | The conditional update lets only as many through as the balance covers. |
 | Concurrency | A provider event and the sweeper act on one payment at once | Both take the payment's row lock; the second sees the new state and does nothing. |
+| Concurrency | A provider event is consumed while the answer to `Initiate` is still on its way | The event is applied. The late answer does not move the attempt back. |
+| Concurrency | A worker's claim runs out during a call and another worker repeats the step | The first worker's result is dropped. The provider saw the same attempt id twice and answered the same. |
 | Concurrency | Two `payd` instances | Claims with `SKIP LOCKED` and `claimed_until` for the saga and for the outbox. |
 | Concurrency | The consumer group rebalances in the middle of a record | The record is processed again by the new owner; see idempotency. |
 | Shutdown | `SIGTERM` during a provider call | The call finishes or times out; the claim is released; no goroutine is left running. |
