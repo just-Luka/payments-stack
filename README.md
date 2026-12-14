@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="https://raw.githubusercontent.com/just-Luka/payments-stack/main/docs/banner.svg" alt="payments-stack: a payments core in Go where every payment ends in exactly one known state" width="100%">
+</p>
+
 # payments-stack
 
 A small payments core in Go: deposits and withdrawals for a client account, carried out through payment providers that answer late, twice, in the wrong order, or not at all.
