@@ -29,17 +29,27 @@ type Postgres struct {
 // StartPostgres starts the server. The caller stops it with Stop, also
 // when a later step of its set-up fails.
 func StartPostgres(ctx context.Context) (*Postgres, error) {
-	container, err := postgres.Run(ctx, PostgresImage,
-		postgres.WithDatabase("postgres"),
-		postgres.WithUsername("test"),
-		postgres.WithPassword("test"),
-		postgres.BasicWaitStrategies(),
-		// The data lives in memory and is never synced: these databases
-		// are thrown away. PostgreSQL 18 keeps its data below
-		// /var/lib/postgresql, one level above where older images had it.
-		testcontainers.WithTmpfs(map[string]string{"/var/lib/postgresql": "rw"}),
-		testcontainers.WithCmdArgs("-c", "synchronous_commit=off", "-c", "full_page_writes=off"),
-	)
+	var container *postgres.PostgresContainer
+	err := retryStart(ctx, func() error {
+		c, err := postgres.Run(ctx, PostgresImage,
+			postgres.WithDatabase("postgres"),
+			postgres.WithUsername("test"),
+			postgres.WithPassword("test"),
+			postgres.BasicWaitStrategies(),
+			// The data lives in memory and is never synced: these databases
+			// are thrown away. PostgreSQL 18 keeps its data below
+			// /var/lib/postgresql, one level above where older images had it.
+			testcontainers.WithTmpfs(map[string]string{"/var/lib/postgresql": "rw"}),
+			testcontainers.WithCmdArgs("-c", "synchronous_commit=off", "-c", "full_page_writes=off"),
+		)
+		if err != nil {
+			// Whatever a failed try created is removed before the next one.
+			_ = testcontainers.TerminateContainer(c)
+			return err
+		}
+		container = c
+		return nil
+	})
 	p := &Postgres{container: container}
 	if err != nil {
 		return p, fmt.Errorf("testkit: start postgres: %w", err)

@@ -78,25 +78,34 @@ func StartKafka(ctx context.Context) (*Kafka, error) {
 	}
 	k := &Kafka{Brokers: []string{proxy.Addr()}, proxy: proxy}
 
-	k.container, err = testcontainers.Run(ctx, KafkaImage,
-		testcontainers.WithExposedPorts(clientPort),
-		testcontainers.WithEnv(map[string]string{
-			"KAFKA_NODE_ID":                                  "1",
-			"KAFKA_PROCESS_ROLES":                            "broker,controller",
-			"KAFKA_LISTENERS":                                "PLAINTEXT://0.0.0.0:9092,BROKER://0.0.0.0:9093,CONTROLLER://0.0.0.0:9094",
-			"KAFKA_ADVERTISED_LISTENERS":                     "PLAINTEXT://" + proxy.Addr() + ",BROKER://localhost:9093",
-			"KAFKA_LISTENER_SECURITY_PROTOCOL_MAP":           "PLAINTEXT:PLAINTEXT,BROKER:PLAINTEXT,CONTROLLER:PLAINTEXT",
-			"KAFKA_INTER_BROKER_LISTENER_NAME":               "BROKER",
-			"KAFKA_CONTROLLER_LISTENER_NAMES":                "CONTROLLER",
-			"KAFKA_CONTROLLER_QUORUM_VOTERS":                 "1@localhost:9094",
-			"KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR":         "1",
-			"KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR": "1",
-			"KAFKA_TRANSACTION_STATE_LOG_MIN_ISR":            "1",
-			"KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS":         "0",
-			"KAFKA_AUTO_CREATE_TOPICS_ENABLE":                "false",
-		}),
-		testcontainers.WithWaitStrategy(wait.ForLog("Kafka Server started")),
-	)
+	err = retryStart(ctx, func() error {
+		c, err := testcontainers.Run(ctx, KafkaImage,
+			testcontainers.WithExposedPorts(clientPort),
+			testcontainers.WithEnv(map[string]string{
+				"KAFKA_NODE_ID":                                  "1",
+				"KAFKA_PROCESS_ROLES":                            "broker,controller",
+				"KAFKA_LISTENERS":                                "PLAINTEXT://0.0.0.0:9092,BROKER://0.0.0.0:9093,CONTROLLER://0.0.0.0:9094",
+				"KAFKA_ADVERTISED_LISTENERS":                     "PLAINTEXT://" + proxy.Addr() + ",BROKER://localhost:9093",
+				"KAFKA_LISTENER_SECURITY_PROTOCOL_MAP":           "PLAINTEXT:PLAINTEXT,BROKER:PLAINTEXT,CONTROLLER:PLAINTEXT",
+				"KAFKA_INTER_BROKER_LISTENER_NAME":               "BROKER",
+				"KAFKA_CONTROLLER_LISTENER_NAMES":                "CONTROLLER",
+				"KAFKA_CONTROLLER_QUORUM_VOTERS":                 "1@localhost:9094",
+				"KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR":         "1",
+				"KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR": "1",
+				"KAFKA_TRANSACTION_STATE_LOG_MIN_ISR":            "1",
+				"KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS":         "0",
+				"KAFKA_AUTO_CREATE_TOPICS_ENABLE":                "false",
+			}),
+			testcontainers.WithWaitStrategy(wait.ForLog("Kafka Server started")),
+		)
+		if err != nil {
+			// Whatever a failed try created is removed before the next one.
+			_ = testcontainers.TerminateContainer(c, testcontainers.StopTimeout(0))
+			return err
+		}
+		k.container = c
+		return nil
+	})
 	if err != nil {
 		return k, fmt.Errorf("testkit: start %s: %w", KafkaImage, err)
 	}
